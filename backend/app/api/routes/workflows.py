@@ -9,13 +9,78 @@ from app.integrations.models import ExecutionRequest, IntegrationResult
 from app.integrations.slack import SlackIntegration
 
 from app.agent.service import AgentService
+from app.agent.project_view import build_project_overview
+from app.agent.optimization import optimize_plan
+from app.agent.validation import validate_plan
 from app.api.dependencies import get_agent_service
 from app.api.dependencies import get_workspace
 from app.models.workflow import WorkflowState, WorkflowSummary
-from app.models.workspace import PlanRevisionRequest, RecommendationDecision, TaskPatch, TaskTransition, WorkflowEvent, WorkflowEvidence, WorkflowUpdateRequest
+from app.models.project_view import ProjectOverview
+from app.models.plan import CandidatePlan, CandidateTask
+from app.models.task import TaskNote
+from app.models.workspace import (
+    PlanRevisionRequest,
+    ProjectDetailsRequest,
+    RecommendationDecision,
+    TaskNoteRequest,
+    TaskPatch,
+    TaskTransition,
+    WorkflowEvent,
+    WorkflowEvidence,
+    WorkflowUpdateRequest,
+)
 from app.workspace import Conflict, NotFound, WorkspaceError, WorkspaceStore, transition_task
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
+
+
+def _title(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Project title cannot be empty.")
+    return cleaned
+
+
+def _candidate_plan(workflow: WorkflowState, tasks: list) -> CandidatePlan:
+    candidate_tasks = []
+    for task in tasks:
+        candidate_tasks.append(
+            CandidateTask(
+                task_id=task.id,
+                title=task.title,
+                description=task.description,
+                completion_criteria=task.completion_criteria or [],
+                deliverable=task.deliverable,
+                deliverable_refs=task.deliverable_refs or [],
+                assumptions=task.assumptions or [],
+                dependencies=task.dependencies,
+                effort=task.effort,
+                priority=task.priority if task.priority in {"low", "medium", "high"} else None,
+                requirement_id=task.requirement_ids[0] if task.requirement_ids else None,
+                procedure_id=task.procedure_sources[0] if task.procedure_sources else None,
+                required_approvals=task.required_approvals or [],
+            )
+        )
+    return CandidatePlan(
+        rationale=workflow.candidate_plan.rationale if workflow.candidate_plan else "User-maintained project plan.",
+        assumptions=workflow.candidate_plan.assumptions if workflow.candidate_plan else [],
+        tasks=candidate_tasks,
+    )
+
+
+def _refresh_plan_derivations(workflow: WorkflowState, tasks: list) -> None:
+    completed_ids = [task.id for task in tasks if task.status == "completed"]
+    deadline = workflow.work_request.deadline if workflow.work_request else None
+    workflow.plan_validation = validate_plan(
+        candidate_plan=_candidate_plan(workflow, tasks),
+        requirements=workflow.requirements,
+        revision_count=workflow.plan_revision_count,
+    )
+    workflow.optimization = optimize_plan(
+        candidate_plan=_candidate_plan(workflow, tasks),
+        deadline=deadline,
+        completed_task_ids=completed_ids,
+    )
 
 
 def _workspace_workflow(workflow_id: str, service: AgentService, workspace: WorkspaceStore) -> WorkflowState:
@@ -37,12 +102,17 @@ def _workspace_workflow(workflow_id: str, service: AgentService, workspace: Work
     durable = service.get_workflow(workflow_id)
 
     if durable is not None and (local is None or durable.updated_at > local.updated_at):
-        return workspace.ensure(durable)
+        return _with_overview(workspace.ensure(durable))
     if local is not None:
-        return local
+        return _with_overview(local)
     if durable is not None:
-        return workspace.ensure(durable)
+        return _with_overview(workspace.ensure(durable))
     raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found.")
+
+
+def _with_overview(workflow: WorkflowState) -> WorkflowState:
+    workflow.overview = build_project_overview(workflow)
+    return workflow
 
 
 def _raise(error: WorkspaceError) -> None:
@@ -82,7 +152,7 @@ def refresh_workflow(
     # Sync the fresh source into SQLite so the optimistic-version check in
     # save() passes even if SQLite held a different version.
     workspace.ensure(workflow)
-    try: return workspace.save(rebuilt, workflow.version, "assessment_completed", actor="system")
+    try: return _with_overview(workspace.save(rebuilt, workflow.version, "assessment_completed", actor="system"))
     except WorkspaceError as error: _raise(error)
 
 
@@ -91,8 +161,16 @@ def patch_task(workflow_id: str, task_id: str, payload: TaskPatch, service: Agen
     workflow = _workspace_workflow(workflow_id, service, workspace)
     task = next((item for item in workflow.tasks if item.id == task_id), None)
     if task is None: raise HTTPException(status_code=404, detail=f"Task {task_id} not found.")
-    for field, value in payload.model_dump(exclude_none=True, exclude={"version"}).items(): setattr(task, field, value)
-    try: return workspace.save(workflow, payload.version, "task_edited", task_id, {"fields": list(payload.model_dump(exclude_none=True, exclude={"version"}))})
+    changed_fields = payload.model_dump(exclude_none=True, exclude={"version"})
+    for field, value in changed_fields.items():
+        if field == "notes":
+            task.notes = [TaskNote(content=item.strip()) for item in value if item.strip()]
+        else:
+            setattr(task, field, value)
+    _refresh_plan_derivations(workflow, workflow.tasks)
+    if "dependencies" in changed_fields and workflow.recommendation:
+        workflow.recommendation.status = "stale"
+    try: return _with_overview(workspace.save(workflow, payload.version, "task_edited", task_id, {"fields": list(payload.model_dump(exclude_none=True, exclude={"version"}))}))
     except WorkspaceError as error: _raise(error)
 
 
@@ -101,14 +179,65 @@ def transition(workflow_id: str, task_id: str, payload: TaskTransition, service:
     workflow = _workspace_workflow(workflow_id, service, workspace)
     try:
         transition_task(workflow, task_id, payload.status)
-        return workspace.save(workflow, payload.version, "task_status_changed", task_id, {"status": payload.status, "reason": payload.reason or ""})
+        if (
+            workflow.recommendation
+            and workflow.recommendation.affected_task == task_id
+            and payload.status in {"completed", "cancelled"}
+        ):
+            workflow.recommendation.status = "stale"
+        return _with_overview(workspace.save(workflow, payload.version, "task_status_changed", task_id, {"status": payload.status, "reason": payload.reason or ""}))
     except WorkspaceError as error: _raise(error)
+
+
+@router.post("/{workflow_id}/tasks/{task_id}/notes", response_model=WorkflowState)
+def add_task_note(
+    workflow_id: str,
+    task_id: str,
+    payload: TaskNoteRequest,
+    service: AgentService = Depends(get_agent_service),
+    workspace: WorkspaceStore = Depends(get_workspace),
+) -> WorkflowState:
+    workflow = _workspace_workflow(workflow_id, service, workspace)
+    task = next((item for item in workflow.tasks if item.id == task_id), None)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    task.notes.append(TaskNote(content=payload.content.strip()))
+    try:
+        return _with_overview(workspace.save(workflow, payload.version if hasattr(payload, "version") else workflow.version, "task_note_added", task_id, {}, actor="user"))
+    except WorkspaceError as error:
+        _raise(error)
 
 
 @router.get("/{workflow_id}/events", response_model=list[WorkflowEvent])
 def events(workflow_id: str, service: AgentService = Depends(get_agent_service), workspace: WorkspaceStore = Depends(get_workspace)) -> list[WorkflowEvent]:
     _workspace_workflow(workflow_id, service, workspace)
     return workspace.events(workflow_id)
+
+
+@router.patch("/{workflow_id}", response_model=WorkflowState)
+def update_project_details(
+    workflow_id: str,
+    payload: ProjectDetailsRequest,
+    service: AgentService = Depends(get_agent_service),
+    workspace: WorkspaceStore = Depends(get_workspace),
+) -> WorkflowState:
+    workflow = _workspace_workflow(workflow_id, service, workspace)
+    cleaned_title = _title(payload.title)
+    workflow.project_title = cleaned_title
+    if workflow.work_request is not None:
+        workflow.work_request.title = cleaned_title
+    try:
+        return _with_overview(
+            workspace.save(
+                workflow,
+                payload.version,
+                "project_details_updated",
+                details={"fields": ["title"]},
+                actor="user",
+            )
+        )
+    except WorkspaceError as error:
+        _raise(error)
 
 
 @router.get("/{workflow_id}/evidence", response_model=list[WorkflowEvidence])
@@ -120,7 +249,11 @@ def evidence(workflow_id: str, service: AgentService = Depends(get_agent_service
 @router.post("/{workflow_id}/plan/revisions", response_model=WorkflowState)
 def revise_plan(workflow_id: str, payload: PlanRevisionRequest, service: AgentService = Depends(get_agent_service), workspace: WorkspaceStore = Depends(get_workspace)) -> WorkflowState:
     workflow = _workspace_workflow(workflow_id, service, workspace)
-    try: return workspace.revise(workflow, payload.version, payload.tasks, payload.reason)
+    workflow.tasks = payload.tasks
+    _refresh_plan_derivations(workflow, payload.tasks)
+    if workflow.recommendation:
+        workflow.recommendation.status = "stale"
+    try: return _with_overview(workspace.revise(workflow, payload.version, payload.tasks, payload.reason))
     except WorkspaceError as error: _raise(error)
 
 
@@ -129,7 +262,7 @@ def update(workflow_id: str, payload: WorkflowUpdateRequest, service: AgentServi
     workflow = _workspace_workflow(workflow_id, service, workspace)
     workflow.execution_metadata.setdefault("user_updates", []).append({"text": payload.text, "at": "user-provided"})
     workflow.last_assessed_at = workflow.updated_at
-    try: return workspace.save(workflow, payload.version, "user_information_supplied", details={"text": payload.text}, actor="user")
+    try: return _with_overview(workspace.save(workflow, payload.version, "user_information_supplied", details={"text": payload.text}, actor="user"))
     except WorkspaceError as error: _raise(error)
 
 
@@ -140,7 +273,7 @@ def recommendation_decision(workflow_id: str, recommendation_id: str, payload: R
     if recommendation is None or recommendation.recommendation_id != recommendation_id: raise HTTPException(status_code=404, detail="Recommendation not found.")
     if recommendation.status == "stale" or workflow.version != payload.version: raise HTTPException(status_code=409, detail="Recommendation is stale. Review the current workflow first.")
     recommendation.status = payload.decision; recommendation.decision_reason = payload.reason; recommendation.decided_at = workflow.updated_at
-    try: return workspace.save(workflow, payload.version, "recommendation_" + payload.decision, recommendation_id, {"reason": payload.reason or ""})
+    try: return _with_overview(workspace.save(workflow, payload.version, "recommendation_" + payload.decision, recommendation_id, {"reason": payload.reason or ""}))
     except WorkspaceError as error: _raise(error)
 
 
@@ -213,7 +346,7 @@ async def execute_recommendation(
         }
     )
     event_type = "integration_executed" if results else "recommendation_acknowledged"
-    return workspace.save(
+    return _with_overview(workspace.save(
         workflow,
         payload.version,
         event_type,
@@ -223,4 +356,14 @@ async def execute_recommendation(
             "ok": all(result.ok for result in results),
         },
         actor="user",
-    )
+    ))
+
+
+@router.get("/{workflow_id}/overview", response_model=ProjectOverview)
+def project_overview(
+    workflow_id: str,
+    service: AgentService = Depends(get_agent_service),
+    workspace: WorkspaceStore = Depends(get_workspace),
+) -> ProjectOverview:
+    workflow = _workspace_workflow(workflow_id, service, workspace)
+    return workflow.overview or build_project_overview(workflow)

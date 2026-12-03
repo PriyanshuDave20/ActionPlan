@@ -105,3 +105,38 @@ def test_unknown_workflow_404(components):
     response = client.get("/workflows/wf_missing")
     assert response.status_code == 404
     app.dependency_overrides.clear()
+
+
+def test_update_project_title_persists(components):
+    client = _client(components)
+    created = client.post("/goals?sync=true", json={"goal": "Update the title"}).json()
+    workflow_id = created["workflow_id"]
+    response = client.patch(
+        f"/workflows/{workflow_id}",
+        json={"title": "Launch readiness plan", "version": created["version"]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["project_title"] == "Launch readiness plan"
+    assert body["work_request"]["title"] == "Launch readiness plan"
+    assert body["overview"]["status"] in {
+        "ready_to_begin", "in_progress", "blocked", "awaiting_input"
+    }
+    app.dependency_overrides.clear()
+
+
+def test_task_transition_updates_overview(components):
+    client = _client(components)
+    created = client.post("/goals?sync=true", json={"goal": "Track task completion"}).json()
+    workflow_id = created["workflow_id"]
+    task = created["tasks"][0]
+    response = client.post(
+        f"/workflows/{workflow_id}/tasks/{task['id']}/transition",
+        json={"status": "in_progress", "version": created["version"]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert task["id"] not in body["completed_tasks"]
+    assert body["overview"]["status"] == "in_progress"
+    assert body["overview"]["progress_percent"] == 0
+    app.dependency_overrides.clear()

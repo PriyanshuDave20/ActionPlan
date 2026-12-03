@@ -1,8 +1,15 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.models.evidence import Evidence
+
+
+class TaskNote(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    actor: str = "user"
 
 
 class Task(BaseModel):
@@ -25,6 +32,7 @@ class Task(BaseModel):
     requirement_ids: list[str] = Field(default_factory=list)
     procedure_sources: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
+    notes: list[TaskNote] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     readiness: Literal["waiting", "ready", "complete", "blocked", "cancelled"] = "waiting"
 

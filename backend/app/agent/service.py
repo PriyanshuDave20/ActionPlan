@@ -5,6 +5,7 @@ import boto3
 import logging
 
 from app.agent.graph import build_graph
+from app.agent.project_view import build_project_overview
 from app.agent.state import AgentState
 from app.memory.interface import MemoryInterface
 from app.models.work_request import WorkRequestInput
@@ -188,7 +189,11 @@ class AgentService:
             raise
 
         workflow = self._to_workflow_state(result)
-        workflow.execution_state = WorkflowExecutionState.COMPLETED
+        workflow.execution_state = (
+            WorkflowExecutionState.NEEDS_REVIEW
+            if result.get("execution_metadata", {}).get("plan_failed")
+            else WorkflowExecutionState.COMPLETED
+        )
         # The graph's memory node replaces execution_metadata with a minimal
         # dict; keep any user-added entries (e.g. ingested documents).
         workflow.execution_metadata = {
@@ -401,6 +406,7 @@ class AgentService:
 
 def _to_summary(workflow: WorkflowState) -> WorkflowSummary:
     work_request = workflow.work_request
+    overview = build_project_overview(workflow)
     return WorkflowSummary(
         workflow_id=workflow.workflow_id,
         title=workflow.project_title or workflow.original_goal,
@@ -409,6 +415,8 @@ def _to_summary(workflow: WorkflowState) -> WorkflowSummary:
         deadline=work_request.deadline if work_request else None,
         priority=(work_request.priority or "medium") if work_request else "medium",
         execution_state=workflow.execution_state.value,
+        project_status=overview.status,
+        progress_percent=overview.progress_percent,
         total_tasks=len(workflow.tasks),
         completed_tasks=len([
             task for task in workflow.tasks if task.status == "completed"

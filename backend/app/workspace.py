@@ -174,7 +174,7 @@ def transition_task(workflow: WorkflowState, task_id: str, target: str) -> Task:
     task = next((item for item in workflow.tasks if item.id == task_id), None)
     if not task: raise NotFound(f"Task {task_id} not found.")
     recompute_readiness(workflow.tasks)
-    allowed = {"pending":{"ready","blocked","cancelled"},"ready":{"in_progress","blocked","cancelled","pending"},"in_progress":{"completed","blocked","cancelled"},"blocked":{"pending","ready","cancelled"},"completed":set(),"cancelled":set()}
+    allowed = {"pending":{"ready","blocked","cancelled"},"ready":{"in_progress","blocked","cancelled","pending"},"in_progress":{"completed","blocked","cancelled"},"blocked":{"pending","ready","cancelled"},"completed":{"pending"},"cancelled":set()}
     if target not in allowed[task.status]: raise WorkspaceError(f"Cannot transition task from {task.status} to {target}.")
     if target in {"ready","in_progress"} and task.readiness != "ready": raise WorkspaceError("Dependencies must be completed before this task can start.")
     task.status = target

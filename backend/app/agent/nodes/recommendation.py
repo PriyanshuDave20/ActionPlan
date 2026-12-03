@@ -43,6 +43,25 @@ def _unblocks_count(task_id: str, dependents: dict[str, list[str]]) -> int:
     return len(dependents.get(task_id, []))
 
 
+def _preserve_decision(
+    recommendation: Recommendation, existing: Recommendation | None
+) -> Recommendation:
+    """Keep a prior human decision when the same action remains recommended."""
+    if (
+        existing
+        and recommendation.action == existing.action
+        and recommendation.affected_task == existing.affected_task
+        and existing.status in {"accepted", "rejected", "revision_requested"}
+    ):
+        recommendation.recommendation_id = (
+            existing.recommendation_id or recommendation.recommendation_id
+        )
+        recommendation.status = existing.status
+        recommendation.decided_at = existing.decided_at
+        recommendation.decision_reason = existing.decision_reason
+    return recommendation
+
+
 def recommendation_node(state: AgentState) -> AgentState:
     """Recommend the most useful next action based on real task readiness.
 
@@ -58,10 +77,11 @@ def recommendation_node(state: AgentState) -> AgentState:
         "high" if optimization and optimization.deadline_feasible is False else "normal"
     )
     workflow_id = state.get("workflow_id", "")
+    existing_recommendation = state.get("recommendation")
 
     if not tasks:
-        return {
-            "recommendation": Recommendation(
+        recommendation = _preserve_decision(
+            Recommendation(
                 recommendation_id=f"rec_{workflow_id}",
                 workflow_id=workflow_id,
                 action="no_action",
@@ -70,6 +90,10 @@ def recommendation_node(state: AgentState) -> AgentState:
                 critical_path=critical_path,
                 deadline_pressure=pressure,
             ),
+            existing_recommendation,
+        )
+        return {
+            "recommendation": recommendation,
             "execution_metadata": {"recommendation": "completed"},
         }
 
@@ -91,8 +115,8 @@ def recommendation_node(state: AgentState) -> AgentState:
         victim = tasks[0]
         outstanding = waiting_on.get(victim.id, [])
         waiting_names = ", ".join(complete_name(dep) for dep in outstanding[:3]) or "upstream work"
-        return {
-            "recommendation": Recommendation(
+        recommendation = _preserve_decision(
+            Recommendation(
                 recommendation_id=f"rec_{workflow_id}",
                 workflow_id=workflow_id,
                 action="await_dependency",
@@ -106,6 +130,10 @@ def recommendation_node(state: AgentState) -> AgentState:
                 deadline_pressure=pressure,
                 priority="medium",
             ),
+            existing_recommendation,
+        )
+        return {
+            "recommendation": recommendation,
             "execution_metadata": {"recommendation": "completed"},
         }
 
@@ -149,8 +177,8 @@ def recommendation_node(state: AgentState) -> AgentState:
     )
     reason_parts.append(expected)
 
-    return {
-        "recommendation": Recommendation(
+    recommendation = _preserve_decision(
+        Recommendation(
             recommendation_id=f"rec_{workflow_id}",
             workflow_id=workflow_id,
             action="start_task",
@@ -160,5 +188,9 @@ def recommendation_node(state: AgentState) -> AgentState:
             deadline_pressure=pressure,
             priority="high" if (best_id in critical_path or unblocks >= 2) else "medium",
         ),
+        existing_recommendation,
+    )
+    return {
+        "recommendation": recommendation,
         "execution_metadata": {"recommendation": "completed"},
     }

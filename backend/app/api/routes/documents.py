@@ -29,5 +29,19 @@ async def ingest_document_route(
         if filename not in documents:
             documents.append(filename)
         workflow.execution_metadata["documents"] = documents
+        records = list(workflow.execution_metadata.get("document_records", []))
+        records = [
+            record
+            for record in records
+            if isinstance(record, dict) and record.get("name") != filename
+        ]
+        records.append(
+            {
+                "name": filename,
+                "status": "indexed",
+                "chunks": ingested.chunks,
+            }
+        )
+        workflow.execution_metadata["document_records"] = records
         service.memory.save_workflow(workflow)
     return IngestResponse(filename=ingested.filename, chunks=ingested.chunks)

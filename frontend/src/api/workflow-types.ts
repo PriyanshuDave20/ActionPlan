@@ -107,8 +107,15 @@ export interface Task {
   requirement_ids: string[];
   procedure_sources: string[];
   evidence: Evidence[];
+  notes?: TaskNote[];
   acceptance_criteria?: string[];
   readiness?: string;
+}
+
+export interface TaskNote {
+  content: string;
+  created_at: string;
+  actor: string;
 }
 
 export interface ProcedureOption {
@@ -154,6 +161,7 @@ export interface Recommendation {
   critical_path: string[];
   deadline_pressure: string;
   evidence: string[];
+  decision_reason?: string | null;
 }
 
 export interface OptimizationResult {
@@ -184,6 +192,7 @@ export interface Blocker {
   task_id: string;
   type: string;
   message: string;
+  affected_task_ids?: string[];
 }
 
 /** Response of POST /goals and GET /workflows/{id}. Mirrors WorkflowState. */
@@ -216,6 +225,7 @@ export interface WorkflowState {
   last_assessed_at?: string | null;
   execution_state: "queued" | "running" | "needs_review" | "completed" | "failed";
   execution_error: string | null;
+  overview?: ProjectOverview | null;
 }
 
 export interface WorkflowSummary {
@@ -228,10 +238,74 @@ export interface WorkflowSummary {
   deadline: string | null;
   priority: Priority;
   execution_state: "queued" | "running" | "needs_review" | "completed" | "failed";
+  project_status?: "planning" | "ready_to_begin" | "in_progress" | "awaiting_input" | "blocked" | "completed" | "attention";
+  progress_percent?: number;
   total_tasks: number;
   completed_tasks: number;
   blocker_count: number;
   recommendation_action: string | null;
+}
+
+export interface ProjectOverview {
+  status: "planning" | "ready_to_begin" | "in_progress" | "awaiting_input" | "blocked" | "completed" | "attention";
+  status_label: string;
+  status_reason: string;
+  progress_percent: number;
+  task_counts: {
+    total: number;
+    completed: number;
+    active: number;
+    remaining: number;
+    blocked: number;
+    cancelled: number;
+  };
+  next_action: {
+    title: string;
+    reason: string;
+    outcome?: string | null;
+    enables: string[];
+    requires: string[];
+    task_title?: string | null;
+    task_id?: string | null;
+    recommendation_id?: string | null;
+    status: "open" | "accepted" | "rejected" | "revision_requested" | "stale";
+    can_start: boolean;
+    parallel_tasks: string[];
+  } | null;
+  next_milestone: {
+    title: string;
+    task_title?: string | null;
+    task_id?: string | null;
+  } | null;
+  blockers: {
+    title: string;
+    explanation: string;
+    action_needed: string;
+    affected_task_titles: string[];
+    prerequisite_task_title?: string | null;
+  }[];
+  documents: {
+    name: string;
+    status: "uploaded" | "processing" | "indexed" | "failed";
+    chunks?: number | null;
+  }[];
+  validation: {
+    valid: boolean;
+    summary: string;
+    errors: string[];
+    warnings: string[];
+  };
+  insights: {
+    critical_path: string[];
+    relative_effort: number;
+    parallel_tasks: string[][];
+    deadline?: string | null;
+    days_until_deadline?: number | null;
+    deadline_note?: string | null;
+    assumptions: string[];
+    missing_information: string[];
+    planning_notes: string[];
+  };
 }
 
 export interface WorkflowEvent { event_id: string; event_type: string; occurred_at: string; entity_id?: string | null; details: Record<string, unknown>; actor: string; version?: number; }

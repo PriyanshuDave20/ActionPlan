@@ -103,7 +103,8 @@ def test_optimization_critical_path_and_deadline():
     result = optimize_plan(plan, deadline=date(2030, 1, 1), completed_task_ids=[])
     assert result.critical_path == ["task_1", "task_2", "task_3"]
     assert result.critical_path_effort >= 5
-    assert result.deadline_feasible is True
+    assert result.deadline_feasible is None
+    assert "relative" in result.summary.lower()
 
 
 def test_optimization_parallel_chains_detected():

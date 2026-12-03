@@ -165,6 +165,13 @@ export function getWorkflowRequest(workflowId: string): Promise<WorkflowState> {
   );
 }
 
+export function updateProjectDetailsRequest(workflowId: string, title: string, version: number): Promise<WorkflowState> {
+  return requestJson<WorkflowState>(
+    `/workflows/${encodeURIComponent(workflowId)}`,
+    jsonInit("PATCH", { title, version }),
+  );
+}
+
 export function listWorkflowsRequest(): Promise<WorkflowSummary[]> {
   return requestJson<WorkflowSummary[]>("/workflows");
 }
@@ -191,6 +198,12 @@ export function refreshWorkflowRequest(workflowId: string): Promise<WorkflowStat
 
 export function transitionTaskRequest(workflowId: string, taskId: string, status: string, version: number, reason?: string): Promise<WorkflowState> {
   return requestJson(`/workflows/${encodeURIComponent(workflowId)}/tasks/${encodeURIComponent(taskId)}/transition`, jsonInit("POST", { status, version, reason }));
+}
+export function patchTaskRequest(workflowId: string, taskId: string, payload: { description?: string; notes?: string[] }, version: number): Promise<WorkflowState> {
+  return requestJson(`/workflows/${encodeURIComponent(workflowId)}/tasks/${encodeURIComponent(taskId)}`, jsonInit("PATCH", { ...payload, version }));
+}
+export function addTaskNoteRequest(workflowId: string, taskId: string, content: string, version: number): Promise<WorkflowState> {
+  return requestJson(`/workflows/${encodeURIComponent(workflowId)}/tasks/${encodeURIComponent(taskId)}/notes`, jsonInit("POST", { content, version }));
 }
 export function submitUpdateRequest(workflowId: string, text: string, version: number): Promise<WorkflowState> {
   return requestJson(`/workflows/${encodeURIComponent(workflowId)}/updates`, jsonInit("POST", { text, version }));

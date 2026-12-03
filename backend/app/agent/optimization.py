@@ -49,11 +49,27 @@ def optimize_plan(
     """Deterministic optimization: critical path, parallelism, deadline check."""
 
     tasks = candidate_plan.tasks
-    critical_path, critical_path_effort = _critical_path(tasks, "task")
+    completed = set(completed_task_ids or [])
+    remaining_tasks = [
+        task for task in tasks if task.task_id not in completed
+    ]
+    remaining_tasks = [
+        task.model_copy(
+            update={
+                "dependencies": [
+                    dependency
+                    for dependency in task.dependencies
+                    if dependency not in completed
+                ]
+            }
+        )
+        for task in remaining_tasks
+    ]
+    critical_path, critical_path_effort = _critical_path(remaining_tasks, "task")
     critical_set = set(critical_path)
 
     layers: list[list[str]] = []
-    remaining = sorted((task.task_id for task in tasks if task.task_id not in completed_task_ids),
+    remaining = sorted((task.task_id for task in remaining_tasks),
                        key=lambda tid: sum(len(t.dependencies) for t in tasks if t.task_id == tid))
     by_id = {task.task_id: task for task in tasks}
     placed: set[str] = set()
@@ -81,11 +97,11 @@ def optimize_plan(
     deadline_feasible: bool | None = None
     deadline_notes: str | None = None
     if days_until_deadline is not None:
-        deadline_feasible = days_until_deadline >= critical_path_effort
+        # Effort is qualitative/relative; do not compare it to calendar days.
+        deadline_feasible = None
         deadline_notes = (
-            "Deadline is feasible at the current critical-path estimate."
-            if deadline_feasible
-            else "Deadline is at risk; parallelize or reduce effort."
+            f"Target date is {days_until_deadline} day(s) away. "
+            "Effort estimates are relative and do not imply calendar duration."
         )
 
     notes = [
@@ -96,7 +112,8 @@ def optimize_plan(
 
     return OptimizationResult(
         summary=(
-            f"Critical path is {critical_path_effort} effort unit(s); "
+            f"The longest remaining chain contains {len(critical_path)} task(s) "
+            f"with {critical_path_effort} relative effort unit(s); "
             + (deadline_notes or "no deadline constraint provided.")
         ),
         critical_path=critical_path,

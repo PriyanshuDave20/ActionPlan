@@ -9,9 +9,14 @@ import {
   refreshWorkflowRequest,
   decideRecommendationRequest,
   executeRecommendationRequest,
+  updateProjectDetailsRequest,
+  transitionTaskRequest,
+  addTaskNoteRequest,
+  listEventsRequest,
+  listEvidenceRequest,
   type BackendStatus,
 } from "./api/client";
-import type { WorkflowSummary } from "./api/workflow-types";
+import type { Task, WorkflowEvent, WorkflowEvidence, WorkflowSummary } from "./api/workflow-types";
 import { matchRoute, navigate, useHashRoute } from "./lib/useHashRoute";
 import { setPendingUploads, takePendingUploads } from "./lib/pendingUploads";
 import { useWorkflowStatus } from "./lib/useWorkflowPolling";
@@ -160,24 +165,6 @@ function validationLabel(valid: boolean | undefined): string {
   return "Not checked";
 }
 
-function friendlyStateStatus(status: string): string {
-  if (!status) return "—";
-  if (/execution in progress/i.test(status)) {
-    const match = status.match(/task (\d+) of (\d+)/i);
-    if (match) {
-      return `Your project plan is underway — step ${match[1]} of ${match[2]} is next.`;
-    }
-    return "Your project plan is being prepared.";
-  }
-  if (/all planned tasks are complete/i.test(status)) {
-    return "All planned work is complete.";
-  }
-  if (/no plan produced/i.test(status)) {
-    return "No plan has been produced yet.";
-  }
-  return status;
-}
-
 function friendlyError(reason: unknown): string {
   const message = reason instanceof Error ? reason.message : String(reason);
   if (/recommendation not found/i.test(message)) {
@@ -187,6 +174,66 @@ function friendlyError(reason: unknown): string {
     );
   }
   return message;
+}
+
+function taskName(task: Task | undefined): string {
+  return task?.title || task?.description || "Untitled task";
+}
+
+function taskById(tasks: Task[], id: string | null | undefined): Task | undefined {
+  return id ? tasks.find((task) => task.id === id) : undefined;
+}
+
+function dependencyNames(tasks: Task[], dependencies: string[]): string[] {
+  return dependencies.map((id) => taskById(tasks, id)).filter(Boolean).map((task) => taskName(task as Task));
+}
+
+function canBeginTask(task: Task | undefined): boolean {
+  if (!task) return false;
+  return task.status === "pending" || task.status === "ready" || (task.status === "blocked" && task.readiness === "ready");
+}
+
+function documentLabel(status: string): string {
+  const labels: Record<string, string> = {
+    uploaded: "Uploaded",
+    processing: "Processing",
+    indexed: "Indexed and available",
+    failed: "Failed to process",
+  };
+  return labels[status] ?? "Uploaded";
+}
+
+function eventLabel(event: WorkflowEvent): { title: string; detail: string } {
+  const reason = typeof event.details?.reason === "string" ? event.details.reason : "";
+  const fields: Record<string, string> = {
+    project_created: "Project created",
+    assessment_completed: "Plan assessment completed",
+    plan_revised: "Plan revised",
+    task_status_changed: "Task status changed",
+    task_edited: "Task details updated",
+    task_note_added: "Task note added",
+    recommendation_accepted: "Recommendation accepted",
+    recommendation_rejected: "Recommendation rejected",
+    recommendation_revision_requested: "Plan revision requested",
+    integration_executed: "External hand-off completed",
+    project_details_updated: "Project details updated",
+  };
+  return {
+    title: fields[event.event_type] ?? event.event_type.replace(/_/g, " "),
+    detail: reason || (event.entity_id ? "" : ""),
+  };
+}
+
+function formatDate(value: string | Date | null | undefined): string {
+  if (!value) return "—";
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(value));
+  } catch {
+    return String(value);
+  }
 }
 
 function HomePage() {
@@ -328,11 +375,41 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
   const [reassessing, setReassessing] = useState(false);
   const [executingIntegration, setExecutingIntegration] = useState(false);
   const [jiraProject, setJiraProject] = useState("");
+  const [integrationMessage, setIntegrationMessage] = useState<string | null>(null);
+  const [titleEditing, setTitleEditing] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [titleSaving, setTitleSaving] = useState(false);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [projectEvents, setProjectEvents] = useState<WorkflowEvent[]>([]);
+  const [projectEvidence, setProjectEvidence] = useState<WorkflowEvidence[]>([]);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const pendingRef = useRef<File[] | null>(null);
   const ingestionStartedRef = useRef(false);
 
-  const documents = workflow?.execution_metadata?.documents ?? [];
+  const overview = workflow?.overview ?? null;
   const projectTitle = workflow?.project_title?.trim() || workflow?.original_goal;
+
+  useEffect(() => {
+    if (!workflow) return;
+    let active = true;
+    (async () => {
+      try {
+        const [events, evidence] = await Promise.all([
+          listEventsRequest(workflowId),
+          listEvidenceRequest(workflowId),
+        ]);
+        if (!active) return;
+        setProjectEvents(events);
+        setProjectEvidence(evidence);
+      } catch {
+        // Project history is supplementary; keep the workspace usable if it cannot load.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [workflow, workflowId]);
 
   // After the workflow reaches a terminal state, ingest any documents that
   // were selected during creation. Documents upload only once the initial
@@ -423,6 +500,74 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
     }
   }
 
+  async function handleTitleSave() {
+    if (!workflow || !titleDraft.trim()) return;
+    setTitleSaving(true);
+    setActionError(null);
+    try {
+      const next = await updateProjectDetailsRequest(
+        workflow.workflow_id,
+        titleDraft.trim(),
+        workflow.version,
+      );
+      setWorkflowState(next);
+      setTitleEditing(false);
+    } catch (reason) {
+      setActionError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setTitleSaving(false);
+    }
+  }
+
+  async function handleTaskTransition(task: Task, status: string) {
+    if (!workflow) return;
+    if (status === "completed") {
+      const criteria = task.completion_criteria ?? [];
+      const message = criteria.length
+        ? `Confirm that all completion requirements for "${taskName(task)}" are met.`
+        : `Mark "${taskName(task)}" as complete? This records an explicit user decision.`;
+      if (!window.confirm(message)) return;
+    }
+    setBusyTaskId(task.id);
+    setActionError(null);
+    try {
+      const next = await transitionTaskRequest(
+        workflow.workflow_id,
+        task.id,
+        status,
+        workflow.version,
+      );
+      setWorkflowState(next);
+      const events = await listEventsRequest(workflow.workflow_id).catch(() => []);
+      setProjectEvents(events);
+    } catch (reason) {
+      setActionError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyTaskId(null);
+    }
+  }
+
+  async function handleTaskNote(task: Task) {
+    const content = (noteDrafts[task.id] ?? "").trim();
+    if (!workflow || !content) return;
+    setBusyTaskId(task.id);
+    setActionError(null);
+    try {
+      const next = await addTaskNoteRequest(
+        workflow.workflow_id,
+        task.id,
+        content,
+        workflow.version,
+      );
+      setWorkflowState(next);
+      setNoteDrafts((current) => ({ ...current, [task.id]: "" }));
+    } catch (reason) {
+      setActionError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyTaskId(null);
+    }
+  }
+
 async function decide(decision: string) {
     if (!workflow?.recommendation?.recommendation_id) return;
     try { setWorkflowState(await decideRecommendationRequest(workflow.workflow_id, workflow.recommendation.recommendation_id, decision, workflow.version)); }
@@ -433,6 +578,13 @@ async function decide(decision: string) {
     const currentWorkflow = workflow;
     const recommendation = currentWorkflow?.recommendation;
     if (!currentWorkflow || !recommendation?.recommendation_id) return;
+    const sharedText = `${recommendation.action}. ${recommendation.reason}`;
+    const confirmed = window.confirm(
+      notifySlack
+        ? `Send this recommendation to Slack?\n\n${sharedText}`
+        : `Create a Jira issue${jiraProject ? ` in ${jiraProject}` : ""} with this recommendation?\n\n${sharedText}`,
+    );
+    if (!confirmed) return;
     setExecutingIntegration(true);
     setActionError(null);
     try {
@@ -444,8 +596,14 @@ async function decide(decision: string) {
           jira_project: createJiraIssue ? jiraProject.trim() || undefined : undefined,
         }),
       );
+      setIntegrationMessage(
+        notifySlack
+          ? "Your Slack hand-off request was submitted. Please verify the message in Slack."
+          : "Your Jira issue request was submitted. Please verify the issue in Jira.",
+      );
     } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : String(reason));
+      setIntegrationMessage(null);
+      setActionError(friendlyError(reason));
     } finally {
       setExecutingIntegration(false);
     }
@@ -523,48 +681,66 @@ async function decide(decision: string) {
   }
 
   const tasks = workflow.tasks ?? [];
+  const nextActionTask = overview?.next_action?.task_id
+    ? tasks.find((task) => task.id === overview.next_action?.task_id)
+    : undefined;
+  const blockers = overview?.blockers ?? [];
+  const projectDocuments = overview?.documents ?? [];
 
   return (
     <section className="page">
-    <div className="workflow-head">
-    <div>
-    <h1>{projectTitle}</h1>
-    <span className="muted mono">{workflow.workflow_id}</span>
-    </div>
-
-      <button
-        type="button"
-        className="primary"
-        onClick={handleContinue}
-        disabled={completing}
-      >
-        {completing
-          ? "Updating…"
-          : "Continue workflow"}
-      </button>
-    </div>
-
-    <div className="card documents-card">
-      <div className="section-title-row">
-        <div><p className="eyebrow">PROJECT KNOWLEDGE</p><h2>Documents</h2></div>
+      <div className="workflow-head">
+        <div>
+          <p className="eyebrow">PROJECT</p>
+          {titleEditing ? (
+            <div className="title-editor">
+              <input
+                value={titleDraft}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    handleTitleSave();
+                  }
+                  if (event.key === "Escape") {
+                    setTitleEditing(false);
+                  }
+                }}
+                autoFocus
+                maxLength={160}
+              />
+              <button type="button" className="primary" onClick={handleTitleSave} disabled={titleSaving || !titleDraft.trim()}>
+                {titleSaving ? "Saving…" : "Save"}
+              </button>
+              <button type="button" className="button secondary" onClick={() => setTitleEditing(false)}>Cancel</button>
+            </div>
+          ) : (
+            <h1>{projectTitle}</h1>
+          )}
+          <p className="muted">
+            {overview?.status_label ?? "Preparing"} · {overview?.status_reason ?? "Project information is being prepared."}
+          </p>
+        </div>
+        <button type="button" className="button secondary" onClick={() => { setTitleDraft(projectTitle ?? "Untitled project"); setTitleEditing(true); }}>
+          Edit details
+        </button>
       </div>
-      <p className="muted">Reference files indexed for this project. Ingested content is used as evidence for assessments.</p>
-      {docStatuses.some((d) => d.state !== "added") || reassessing ? (
-        <ul className="selected-files">
-          {docStatuses.map((doc) => (
-            <li key={doc.name}>
-              <span className="file-mark">DOC</span>
-              <span className="file-name">{doc.name}</span>
-              <span className={`doc-status doc-${doc.state}`}>
-                {doc.state === "indexing" ? "Indexing…" : doc.state === "added" ? "Added" : "Failed"}
-              </span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {documents.length ? <ul className="document-list">{documents.map((name) => <li key={name}><span className="document-icon">↳</span>{name}</li>)}</ul> : <p className="empty-inline">No documents added yet.</p>}
-      {reassessing ? <p className="muted">Updating the plan with your documents…</p> : null}
-    </div>
+
+      <div className="card workspace-status-card">
+        <div className="progress-shell" aria-label="Project progress">
+          <div className="progress" style={{ width: `${overview?.progress_percent ?? 0}%` }} />
+        </div>
+        <p>
+          {overview?.progress_percent ?? 0}% complete
+          {overview?.task_counts ? ` · ${overview.task_counts.completed} of ${overview.task_counts.total} tasks done` : ""}
+        </p>
+        {overview?.task_counts ? (
+          <p className="muted">
+            {overview.task_counts.active} active · {overview.task_counts.remaining} remaining · {overview.task_counts.blocked} blocked
+          </p>
+        ) : null}
+      </div>
+
     {error ? <ErrorBanner message={error} /> : null}
 
     {workflow.recommendation ? (
@@ -574,6 +750,15 @@ async function decide(decision: string) {
         </h2>
 
         <p>{workflow.recommendation.reason}</p>
+
+        {overview?.next_action ? (
+          <div className="next-action-details">
+            {overview.next_action.outcome ? <p><strong>Expected outcome:</strong> {overview.next_action.outcome}</p> : null}
+            {overview.next_action.enables.length ? <p><strong>Enables:</strong> {overview.next_action.enables.join(", ")}</p> : null}
+            {overview.next_action.requires.length ? <p><strong>Needs:</strong> {overview.next_action.requires.join(", ")}</p> : null}
+            {overview.next_action.parallel_tasks.length ? <p className="muted">You can also work on {overview.next_action.parallel_tasks.join(", ")} in parallel.</p> : null}
+          </div>
+        ) : null}
 
         <div className="meta-row">
           <span>
@@ -599,6 +784,28 @@ async function decide(decision: string) {
           </span>
         </div>
         <div className="action-row">
+          {nextActionTask && canBeginTask(nextActionTask) ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busyTaskId === nextActionTask.id}
+              onClick={() => handleTaskTransition(nextActionTask, nextActionTask.status === "blocked" ? "ready" : "in_progress")}
+            >
+              {nextActionTask.status === "in_progress" ? "Continue task" : nextActionTask.status === "blocked" ? "Mark ready" : "Begin this task"}
+            </button>
+          ) : null}
+
+          {nextActionTask?.status === "in_progress" ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busyTaskId === nextActionTask.id}
+              onClick={() => handleTaskTransition(nextActionTask, "completed")}
+            >
+              Mark complete
+            </button>
+          ) : null}
+
           {workflow.recommendation.recommendation_id && workflow.recommendation.status === "open" ? (
             <>
               <button className="primary" type="button" onClick={() => decide("accepted")}>Accept</button>
@@ -637,34 +844,17 @@ async function decide(decision: string) {
             </>
           ) : null}
         </div>
+        {integrationMessage ? <p className="success-inline">{integrationMessage}</p> : null}
         <p className="muted">
           Slack and Jira are optional hand-offs. You can continue without either.
         </p>
       </div>
     ) : null}
 
-    {workflow.current_state ? (
-      <div className="card">
-        <h3>Current state</h3>
-
-        <div className="meta-row">
-          <span>
-            Status: {friendlyStateStatus(String(workflow.current_state.status ?? ""))}
-          </span>
-
-          <span>
-            Progress: {String(workflow.current_state.progress ?? 0)}%
-          </span>
-        </div>
-      </div>
-    ) : null}
-
     {workflow.optimization ? (
-      <div className="card">
-        <h3>Optimization</h3>
-
+      <details className="collapsible">
+        <summary>Planning insights</summary>
         <p>{workflow.optimization.summary}</p>
-
         <div className="meta-row">
           <span>
             Critical path:{" "}
@@ -678,7 +868,6 @@ async function decide(decision: string) {
               return names.join(" → ");
             })()}
           </span>
-
           <span>
             Estimated effort:{" "}
             {effortLabel(
@@ -690,7 +879,7 @@ async function decide(decision: string) {
             )}
           </span>
         </div>
-      </div>
+      </details>
     ) : null}
 
     <div className="card">
@@ -717,75 +906,209 @@ async function decide(decision: string) {
         </div>
       ) : null}
 
-      <table className="task-table">
-        <thead>
-          <tr>
-            <th>Status</th>
-            <th>Task</th>
-            <th>Effort</th>
-            <th>Dependencies</th>
-          </tr>
-        </thead>
+      {tasks.length === 0 ? (
+        <p className="empty-inline">No tasks in the plan yet.</p>
+      ) : (
+        <div className="task-grid">
+          {tasks.map((task) => {
+            const prerequisites = dependencyNames(tasks, task.dependencies);
+            return (
+              <article key={task.id} className={`task-card status-${task.status}`}>
+                <div className="task-card-head">
+                  <span className={`status status-${task.status}`}>{taskStatusLabel(task.status)}</span>
+                  <strong>{task.title || task.description}</strong>
+                </div>
 
-        <tbody>
-          {tasks.length === 0 ? (
-            <tr>
-              <td colSpan={4} className="muted">
-                No tasks in the plan.
-              </td>
-            </tr>
-          ) : (
-            tasks.map((task: any) => {
-              const taskStatusClass = `status status-${task.status}`;
-              return (
-                <tr key={task.id}>
-                  <td>
-                    <span className={taskStatusClass}>
-                    {taskStatusLabel(task.status)}
-                    </span>
-                  </td>
+                {task.title && task.description !== task.title ? (
+                  <p>{task.description}</p>
+                ) : null}
 
-                  <td>
-                    <span className="muted task-ref" title={task.id}>{task.id.replace(/^task_/, "").padStart(2, "0")}</span>{" "}
-                    <span className="task-title">{task.title || task.description}</span>
-                    {task.title && task.description !== task.title ? (
-                      <div className="muted task-desc">{task.description}</div>
+                <div className="task-meta">
+                  <span>{effortLabel(task.effort)} effort</span>
+                  <span>{prerequisites.length ? `After: ${prerequisites.join(", ")}` : "No prerequisites"}</span>
+                </div>
+
+                {task.deliverable ? <p><strong>Deliverable:</strong> {task.deliverable}</p> : null}
+                {task.completion_criteria?.length ? (
+                  <ul className="plain-list">
+                    {task.completion_criteria.map((criteria, index) => (
+                      <li key={`${task.id}-criteria-${index}`}>{criteria}</li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                <div className="action-row">
+                  {canBeginTask(task) ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busyTaskId === task.id}
+              onClick={() => handleTaskTransition(task, task.status === "blocked" ? "ready" : "in_progress")}
+                    >
+                      {task.status === "blocked" ? "Mark ready" : "Begin task"}
+                    </button>
+                  ) : null}
+                  {task.status === "in_progress" ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busyTaskId === task.id}
+                      onClick={() => handleTaskTransition(task, "completed")}
+                    >
+                      Mark complete
+                    </button>
+                  ) : null}
+                  {task.status === "completed" ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busyTaskId === task.id}
+                      onClick={() => handleTaskTransition(task, "pending")}
+                    >
+                      Reopen task
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => setSelectedTaskId(selectedTaskId === task.id ? null : task.id)}
+                  >
+                    {selectedTaskId === task.id ? "Hide details" : "View details"}
+                  </button>
+                </div>
+
+                {selectedTaskId === task.id ? (
+                  <div className="task-details">
+                    {task.required_information?.length ? <p><strong>Information needed:</strong> {task.required_information.join(", ")}</p> : null}
+                    {task.required_approvals?.length ? <p><strong>Approvals needed:</strong> {task.required_approvals.join(", ")}</p> : null}
+                    {task.notes?.length ? (
+                      <div>
+                        <strong>Notes</strong>
+                        <ul className="plain-list">
+                          {task.notes.map((note, index) => (
+                            <li key={`${task.id}-note-${index}`}>{note.content}</li>
+                          ))}
+                        </ul>
+                      </div>
                     ) : null}
-                  </td>
-
-                  <td>{effortLabel(task.effort)}</td>
-
-                  <td className="muted">
-                    {(task.dependencies ?? []).map((dep: string) => dep.replace(/^task_/, "")).join(", ") || "—"}
-                  </td>
-                </tr>
-              );
-            })
-          )}
-        </tbody>
-      </table>
+                    {task.evidence?.length ? (
+                      <div>
+                        <strong>Supporting evidence</strong>
+                        <ul className="plain-list">
+                          {task.evidence.map((evidence, index) => (
+                            <li key={`${task.id}-evidence-${index}`}>
+                              {evidence.content}
+                              {evidence.source ? <span className="muted"> — {evidence.source}</span> : null}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                    <form className="note-form" onSubmit={(event) => { event.preventDefault(); handleTaskNote(task); }}>
+                      <input
+                        value={noteDrafts[task.id] ?? ""}
+                        onChange={(event) => setNoteDrafts((current) => ({ ...current, [task.id]: event.target.value }))}
+                        placeholder="Add a note"
+                        aria-label={`Add a note to ${taskName(task)}`}
+                      />
+                      <button type="submit" className="button secondary" disabled={!noteDrafts[task.id]?.trim() || busyTaskId === task.id}>Add note</button>
+                    </form>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
     </div>
 
-    {workflow.detected_blockers?.length ? (
+    {blockers.length ? (
       <div className="card">
         <h3>Blockers</h3>
 
         <ul className="plain-list">
-          {workflow.detected_blockers.map(
-            (blocker: any, index: number) => (
-              <li key={`${blocker.task_id ?? "blocker"}-${index}`}>
-                <code>{blocker.task_id || "plan"}</code>: {blocker.message}
-              </li>
-            ),
-          )}
+          {blockers.map((blocker, index) => (
+            <li key={`blocker-${index}`}>
+              <strong>{blocker.title}</strong>
+              <p>{blocker.explanation}</p>
+              <p className="muted">{blocker.action_needed}</p>
+              {blocker.affected_task_titles.length ? (
+                <p className="muted">Waiting tasks: {blocker.affected_task_titles.join(", ")}</p>
+              ) : null}
+            </li>
+          ))}
         </ul>
       </div>
     ) : null}
 
-    {workflow.memory_context?.length ? (
-      <div className="card">
-        <h3>Memory context</h3>
+    <div className="card documents-card">
+      <div className="section-title-row">
+        <div><p className="eyebrow">PROJECT KNOWLEDGE</p><h2>Documents and evidence</h2></div>
+      </div>
+      <p className="muted">Reference files indexed for this project. Evidence is used to support planning and recommendations.</p>
+      {docStatuses.some((d) => d.state !== "added") || reassessing ? (
+        <ul className="selected-files">
+          {docStatuses.map((doc) => (
+            <li key={doc.name}>
+              <span className="file-mark">DOC</span>
+              <span className="file-name">{doc.name}</span>
+              <span className={`doc-status doc-${doc.state}`}>
+                {doc.state === "indexing" ? "Processing" : doc.state === "added" ? "Indexed" : "Failed to process"}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {projectDocuments.length ? (
+        <ul className="document-list">
+          {projectDocuments.map((document, index) => (
+            <li key={`${document.name}-${index}`}>
+              <span className="document-icon">↳</span>
+              {document.name}
+              <span className="muted"> · {documentLabel(document.status)}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="empty-inline">No documents added yet.</p>
+      )}
+      {reassessing ? <p className="muted">Updating the plan with your documents…</p> : null}
+      {projectEvidence.length ? (
+        <details className="collapsible">
+          <summary>Supporting evidence</summary>
+          <ul className="plain-list">
+            {projectEvidence.map((evidence, index) => (
+              <li key={`project-evidence-${index}`}>
+                {evidence.content}
+                <span className="muted"> — {evidence.source}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </div>
 
+    {projectEvents.length ? (
+      <details className="collapsible">
+        <summary>Project history</summary>
+        <ul className="plain-list">
+          {projectEvents.slice(0, 10).map((event) => {
+            const { title, detail } = eventLabel(event);
+            return (
+              <li key={event.event_id}>
+                <strong>{title}</strong>
+                {detail ? <span> — {detail}</span> : null}
+                <span className="muted"> · {formatDate(event.occurred_at)}</span>
+              </li>
+            );
+          })}
+        </ul>
+      </details>
+    ) : null}
+
+    {workflow.memory_context?.length ? (
+      <details className="collapsible">
+        <summary>Technical diagnostics</summary>
         <ul className="plain-list">
           {workflow.memory_context.map(
             (line: string, index: number) => (
@@ -793,7 +1116,7 @@ async function decide(decision: string) {
             ),
           )}
         </ul>
-      </div>
+      </details>
     ) : null}
   </section>
 

@@ -70,6 +70,11 @@ def build_work_breakdown_node(state: AgentState, llm: LLMProvider) -> AgentState
     # Deterministic graph organization: execution order and parallel groups.
     dependencies = {task.task_id: list(task.dependencies) for task in candidate.tasks}
     order, parallel_groups = topological_order(dependencies)
+    task_by_id = {task.task_id: task for task in candidate.tasks}
+    candidate.tasks = [task_by_id[task_id] for task_id in order if task_id in task_by_id]
+    candidate.tasks.extend(
+        task for task_id, task in task_by_id.items() if task_id not in set(order)
+    )
 
     plan_metadata: dict = {
         "plan": "created",

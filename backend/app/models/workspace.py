@@ -11,6 +11,7 @@ class TaskPatch(BaseModel):
     description: str | None = Field(default=None, min_length=1)
     dependencies: list[str] | None = None
     acceptance_criteria: list[str] | None = None
+    notes: list[str] | None = None
     version: int = Field(ge=1)
 
 
@@ -20,10 +21,19 @@ class TaskTransition(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
 
 
+class TaskNoteRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class WorkflowUpdateRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     version: int = Field(ge=1)
     apply_proposed_changes: bool = False
+
+
+class ProjectDetailsRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    version: int = Field(ge=1)
 
 
 class PlanRevisionRequest(BaseModel):

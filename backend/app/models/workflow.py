@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.models.evidence import Evidence
 from app.models.optimization import OptimizationResult, TargetedEvidence
+from app.models.project_view import ProjectOverview
 from app.models.plan import CandidatePlan, PlanValidationResult
 from app.models.procedure import Procedure
 from app.models.requirement import Requirement
@@ -21,6 +22,7 @@ class Blocker(BaseModel):
     task_id: str = ""
     type: str = "dependency"
     message: str = ""
+    affected_task_ids: list[str] = Field(default_factory=list)
 
 
 class Recommendation(BaseModel):
@@ -62,6 +64,16 @@ class WorkflowSummary(BaseModel):
     deadline: date | None = None
     priority: Literal["low", "medium", "high"] = "medium"
     execution_state: Literal["queued", "running", "needs_review", "completed", "failed"] = "queued"
+    project_status: Literal[
+        "planning",
+        "ready_to_begin",
+        "in_progress",
+        "awaiting_input",
+        "blocked",
+        "completed",
+        "attention",
+    ] = "planning"
+    progress_percent: int = 0
     total_tasks: int = 0
     completed_tasks: int = 0
     blocker_count: int = 0
@@ -112,3 +124,4 @@ class WorkflowState(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
     execution_state: WorkflowExecutionState = WorkflowExecutionState.QUEUED
     execution_error: str | None = None
+    overview: ProjectOverview | None = None
