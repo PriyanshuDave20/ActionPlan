@@ -14,6 +14,7 @@ import {
   addTaskNoteRequest,
   listEventsRequest,
   listEvidenceRequest,
+  ApiError,
   type BackendStatus,
 } from "./api/client";
 import type { Task, WorkflowEvent, WorkflowEvidence, WorkflowSummary } from "./api/workflow-types";
@@ -206,8 +207,6 @@ function documentLabel(status: string): string {
 function eventLabel(event: WorkflowEvent): { title: string; detail: string } {
   const reason = typeof event.details?.reason === "string" ? event.details.reason : "";
   const fields: Record<string, string> = {
-    project_created: "Project created",
-    assessment_completed: "Plan assessment completed",
     plan_revised: "Plan revised",
     task_status_changed: "Task status changed",
     task_edited: "Task details updated",
@@ -215,12 +214,15 @@ function eventLabel(event: WorkflowEvent): { title: string; detail: string } {
     recommendation_accepted: "Recommendation accepted",
     recommendation_rejected: "Recommendation rejected",
     recommendation_revision_requested: "Plan revision requested",
+    recommendation_acknowledged: "Recommendation acknowledged",
     integration_executed: "External hand-off completed",
     project_details_updated: "Project details updated",
+    workflow_synced: "Project synced",
+    user_information_supplied: "Information supplied",
   };
   return {
     title: fields[event.event_type] ?? event.event_type.replace(/_/g, " "),
-    detail: reason || (event.entity_id ? "" : ""),
+    detail: reason,
   };
 }
 
@@ -493,7 +495,19 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
       }
       setCompleting(false);
     } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : String(reason));
+      if (reason instanceof ApiError && reason.status === 409) {
+        // The workflow is already queued/running server-side ("wait for the
+        // current execution to finish"). Re-sync with the backend and keep
+        // polling instead of dead-ending the UI with an action error.
+        try {
+          await refresh();
+          resumePolling();
+        } catch (refreshError) {
+          setActionError(refreshError instanceof Error ? refreshError.message : String(refreshError));
+        }
+      } else {
+        setActionError(reason instanceof Error ? reason.message : String(reason));
+      }
       setCompleting(false);
     }
   }
@@ -510,7 +524,18 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
         resumePolling();
       }
     } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : String(reason));
+      if (reason instanceof ApiError && reason.status === 409) {
+        // Already queued/running server-side: re-sync and resume polling
+        // rather than showing a dead-end error.
+        try {
+          await refresh();
+          resumePolling();
+        } catch (refreshError) {
+          setActionError(refreshError instanceof Error ? refreshError.message : String(refreshError));
+        }
+      } else {
+        setActionError(reason instanceof Error ? reason.message : String(reason));
+      }
     } finally {
       setRetrying(false);
     }
@@ -672,7 +697,7 @@ async function decide(decision: string) {
     );
   }
 
-  if (executionState === "failed" || executionError) {
+  if (executionState === "failed") {
     return (
       <section className="page">
       <p className="eyebrow">PROJECT ISSUE</p>
@@ -705,6 +730,11 @@ async function decide(decision: string) {
 
   return (
     <section className="page">
+      {!isTerminal(executionState) && executionError ? (
+        <p className="muted">
+          A previous attempt failed — the agent is retrying automatically.
+        </p>
+      ) : null}
       <div className="workflow-head">
         <div>
           <p className="eyebrow">PROJECT</p>
@@ -1276,11 +1306,16 @@ export default function App() {
   })();
 
   const interval = setInterval(async () => {
+    if (cancelled) return;
     try {
       const status = await checkBackendHealth();
-      setBackendStatus(status);
+      if (!cancelled) {
+        setBackendStatus(status);
+      }
     } catch {
-      setBackendStatus("error");
+      if (!cancelled) {
+        setBackendStatus("error");
+      }
     }
   }, 30000);
 

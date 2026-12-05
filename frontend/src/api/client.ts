@@ -50,12 +50,34 @@ export async function checkBackendHealth(): Promise<BackendStatus> {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  let signal = init?.signal;
+  let clearTimer: (() => void) | undefined;
+  if (timeoutMs !== undefined) {
+    // Manual AbortController + setTimeout (rather than AbortSignal.timeout)
+    // for broader browser compatibility. A hung connection aborts the fetch,
+    // which throws and maps to the network ApiError below.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    clearTimer = () => clearTimeout(timer);
+    if (signal) {
+      // Merge a caller-supplied signal with the timeout so either one aborts
+      // the request. Nothing currently passes init.signal.
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener("abort", () => controller.abort(), { once: true });
+      }
+    }
+    signal = controller.signal;
+  }
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    response = await fetch(`${API_BASE_URL}${path}`, { ...init, signal });
   } catch {
     throw new ApiError(0, `Cannot reach the backend at ${API_BASE_URL}. Is the API running?`, "network");
+  } finally {
+    clearTimer?.();
   }
   if (!response.ok) {
     let detail = `Request failed with status ${response.status}`;
@@ -91,7 +113,7 @@ export function createGoalRequest(
 export async function getWorkflowStatusRequest(
   workflowId: string,
 ): Promise<{ workflow_id: string; execution_state: string; execution_error: string | null; updated_at: string | null }> {
-  return requestJson(`/goals/${encodeURIComponent(workflowId)}/status`);
+  return requestJson(`/goals/${encodeURIComponent(workflowId)}/status`, undefined, 10_000);
 }
 
 export function continueGoalRequest(
@@ -107,6 +129,8 @@ export function continueGoalRequest(
 export function getWorkflowRequest(workflowId: string): Promise<WorkflowState> {
   return requestJson<WorkflowState>(
     `/workflows/${encodeURIComponent(workflowId)}`,
+    undefined,
+    30_000,
   );
 }
 

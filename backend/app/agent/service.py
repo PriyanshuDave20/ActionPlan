@@ -1,5 +1,6 @@
 from uuid import uuid4
 import threading
+import time
 import json
 import boto3
 import logging
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 # attempt is declared exhausted on the last delivery instead of ending up
 # in the dead-letter queue as a silent surprise.
 MAX_EXECUTION_ATTEMPTS = 3
+
+# Delay before a local-development (daemon-thread) retry of a re-queued
+# workflow. Mirrors the visibility delay an SQS redelivery would incur.
+LOCAL_RETRY_DELAY_SECONDS = 1.0
 
 
 class WorkflowNotFoundError(RuntimeError):
@@ -163,12 +168,26 @@ class AgentService:
             return
 
         # Local development fallback: daemon thread (never used in Lambda,
-        # where WORKFLOW_QUEUE_URL is always configured).
-        def execute_in_background():
+        # where WORKFLOW_QUEUE_URL is always configured). On failure the
+        # record is re-queued by _handle_execution_failure (attempts remain)
+        # and retried in a fresh daemon thread after a short delay, mirroring
+        # SQS redelivery. When attempts are exhausted the record is persisted
+        # FAILED (not QUEUED), so the QUEUED check below terminates the loop.
+        # A "could not claim" failure leaves the record RUNNING (claim held
+        # elsewhere), which also correctly skips the retry.
+        def execute_in_background() -> None:
             try:
                 self._execute_workflow_sync(workflow_id, payload)
             except Exception:
                 logger.exception("Background execution failed for %s", workflow_id)
+                workflow = self.memory.get_workflow(workflow_id)
+                if workflow is not None and workflow.execution_state == (
+                    WorkflowExecutionState.QUEUED
+                ):
+                    # Re-queued by _handle_execution_failure (attempts remain):
+                    # retry in a fresh thread, mirroring SQS redelivery.
+                    time.sleep(LOCAL_RETRY_DELAY_SECONDS)
+                    threading.Thread(target=execute_in_background, daemon=True).start()
 
         thread = threading.Thread(target=execute_in_background, daemon=True)
         thread.start()
@@ -278,8 +297,10 @@ class AgentService:
             if (result.get("execution_metadata") or {}).get("plan_failed")
             else WorkflowExecutionState.COMPLETED
         )
-        # The graph's memory node replaces execution_metadata with a minimal
-        # dict; keep any user-added entries (e.g. ingested documents).
+        # The graph accumulates execution_metadata across nodes (merge
+        # reducer in AgentState), seeded from the claimed record. Overlay the
+        # claimed copy anyway so entries written concurrently during the run
+        # (e.g. ingested documents) are never lost.
         workflow.execution_metadata = {
             **(claimed.execution_metadata or {}),
             **(workflow.execution_metadata or {}),

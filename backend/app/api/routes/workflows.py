@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -361,7 +362,9 @@ async def execute_recommendation(
     workspace: WorkspaceStore = Depends(get_workspace),
 ) -> WorkflowState:
     """Run an explicitly requested integration after a human accepts the recommendation."""
-    workflow = _workspace_workflow(workflow_id, service, workspace)
+    # The DynamoDB/SQLite lookups below are blocking IO; keep them off the
+    # event loop (only the Slack/Jira calls are natively async).
+    workflow = await asyncio.to_thread(_workspace_workflow, workflow_id, service, workspace)
     recommendation = workflow.recommendation
     if recommendation is None or recommendation.recommendation_id != recommendation_id:
         raise HTTPException(status_code=404, detail="Recommendation not found.")
@@ -421,7 +424,8 @@ async def execute_recommendation(
         }
     )
     event_type = "integration_executed" if results else "recommendation_acknowledged"
-    saved = workspace.save(
+    saved = await asyncio.to_thread(
+        workspace.save,
         workflow,
         payload.version,
         event_type,
@@ -432,7 +436,7 @@ async def execute_recommendation(
         },
         actor="user",
     )
-    _sync_user_edit_to_memory(service, saved)
+    await asyncio.to_thread(_sync_user_edit_to_memory, service, saved)
     return _with_overview(saved)
 
 

@@ -2,8 +2,6 @@ from app.agent.state import AgentState
 from app.memory.interface import MemoryInterface
 from app.models.workflow import WorkflowState, utc_now
 
-_HISTORY_CACHE: dict[str, list[str]] = {}
-
 
 def _memory_context(workflow: WorkflowState) -> list[str]:
     lines = [
@@ -16,15 +14,13 @@ def _memory_context(workflow: WorkflowState) -> list[str]:
     return lines
 
 
-def schedule_chat_node():
-    raise RuntimeError("schedule_chat_node is not part of the linear workflow")
-
-
 def update_memory_node(state: AgentState, memory: MemoryInterface) -> AgentState:
     workflow = _state_to_workflow(state, memory)
     memory.save_workflow(workflow)
-    # Merge, don't clobber: earlier nodes record planning metadata
-    # (project type, topological order, notes) in execution_metadata.
+    # The execution_metadata channel merges node updates via the reducer in
+    # app.agent.state, so the planning metadata recorded by earlier nodes
+    # (project type, topological order, notes) is already accumulated in
+    # state; this node only adds its own "memory": "saved" marker on top.
     merged_metadata = dict(state.get("execution_metadata") or {})
     merged_metadata["memory"] = "saved"
     return {

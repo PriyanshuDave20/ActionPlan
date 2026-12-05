@@ -1,4 +1,4 @@
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from app.models.evidence import Evidence
 from app.models.optimization import OptimizationResult, TargetedEvidence
@@ -8,6 +8,20 @@ from app.models.requirement import Requirement
 from app.models.task import Task
 from app.models.work_request import WorkRequest, WorkRequestInput
 from app.models.workflow import Blocker, Recommendation
+
+
+def _merge_metadata(
+    current: dict[str, object] | None,
+    update: dict[str, object] | None,
+) -> dict[str, object]:
+    """LangGraph reducer for ``execution_metadata``: union, update wins.
+
+    Without it, LangGraph's default LastValue channel semantics replace the
+    whole dict, so every node returning a partial ``execution_metadata``
+    clobbers the metadata recorded by earlier nodes (topological order,
+    validation status, ...) before ``update_memory_node`` persists it.
+    """
+    return {**(current or {}), **(update or {})}
 
 
 class AgentState(TypedDict, total=False):
@@ -39,5 +53,5 @@ class AgentState(TypedDict, total=False):
     detected_blockers: list[Blocker]
     recommendation: Recommendation | None
     memory_context: list[str]
-    execution_metadata: dict[str, object]
+    execution_metadata: Annotated[dict[str, object], _merge_metadata]
     incoming_completed_task_ids: list[str]
