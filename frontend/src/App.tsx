@@ -365,6 +365,8 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
     workflow,
     error: pollError,
     refresh,
+    resumePolling,
+    isTerminal,
     setWorkflow: setWorkflowState,
   } = useWorkflowStatus(workflowId);
 
@@ -456,8 +458,12 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
         // newly indexed documents. Never runs for failed workflows.
         setReassessing(true);
         try {
-          await refreshWorkflowRequest(workflowId);
+          const next = await refreshWorkflowRequest(workflowId);
           await refresh();
+          // Reassessment runs asynchronously when a queue is configured.
+          if (next && !isTerminal(next.execution_state)) {
+            resumePolling();
+          }
         } catch (reason) {
           setActionError(reason instanceof Error ? reason.message : String(reason));
         } finally {
@@ -465,7 +471,7 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
         }
       }
     })();
-  }, [workflow, executionState, workflowId, refresh]);
+  }, [workflow, executionState, workflowId, refresh, resumePolling, isTerminal]);
 
   async function handleContinue() {
     if (!workflow) {
@@ -480,6 +486,11 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
         workflow.completed_tasks ?? [],
       );
       setWorkflowState(next);
+      // The continue may run asynchronously (returns a queued workflow);
+      // resume polling so the UI follows it back to a terminal state.
+      if (!isTerminal(next.execution_state)) {
+        resumePolling();
+      }
       setCompleting(false);
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : String(reason));
@@ -491,8 +502,13 @@ function WorkflowPage({ workflowId }: { workflowId: string }) {
     setRetrying(true);
     setActionError(null);
     try {
-      await refreshWorkflowRequest(workflowId);
+      const next = await refreshWorkflowRequest(workflowId);
       await refresh();
+      // Reassessment runs asynchronously when a queue is configured; the
+      // response is a queued workflow, so follow it via polling.
+      if (next && !isTerminal(next.execution_state)) {
+        resumePolling();
+      }
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : String(reason));
     } finally {

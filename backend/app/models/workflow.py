@@ -124,4 +124,11 @@ class WorkflowState(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
     execution_state: WorkflowExecutionState = WorkflowExecutionState.QUEUED
     execution_error: str | None = None
+    # Claim bookkeeping for the async worker. execution_lock holds the
+    # claiming worker's id, claimed_at the claim time (used to take over
+    # stale RUNNING records after a worker crash), execution_attempts the
+    # number of claim cycles (bounded by MAX_EXECUTION_ATTEMPTS).
+    execution_lock: str | None = None
+    claimed_at: datetime | None = None
+    execution_attempts: int = 0
     overview: ProjectOverview | None = None

@@ -32,12 +32,17 @@ function isTerminal(state: string | null): boolean {
  * - Cleans up all timers when the component unmounts or the id changes.
  * - `refresh()` re-fetches the persisted workflow after explicit user
  *   actions (task continuation, decisions, document reassessment).
+ * - `resumePolling()` re-enters the poll loop after a terminal state when
+ *   the user triggered another async pass (continue / reassessment) that
+ *   returned a queued workflow — without discarding the current workflow
+ *   data, so the UI keeps showing tasks while the work rebuilds.
  */
 export function useWorkflowStatus(workflowId: string) {
   const [executionState, setExecutionState] = useState<ExecutionState | null>(null);
   const [executionError, setExecutionError] = useState<string | null>(null);
   const [workflow, setWorkflow] = useState<WorkflowState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pollEpoch, setPollEpoch] = useState(0);
 
   const cancelledRef = useRef(false);
   const inFlightRef = useRef(false);
@@ -52,6 +57,8 @@ export function useWorkflowStatus(workflowId: string) {
     setExecutionError(data.execution_error ?? null);
   }, [workflowId]);
 
+  // Reset all state when the workflow id changes. Kept separate from the
+  // polling effect so resumePolling() does not wipe the current data.
   useEffect(() => {
     cancelledRef.current = false;
     inFlightRef.current = false;
@@ -60,6 +67,11 @@ export function useWorkflowStatus(workflowId: string) {
     setExecutionError(null);
     setWorkflow(null);
     setError(null);
+  }, [workflowId]);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    inFlightRef.current = false;
 
     const poll = async () => {
       if (cancelledRef.current || inFlightRef.current) return;
@@ -105,11 +117,17 @@ export function useWorkflowStatus(workflowId: string) {
       cancelledRef.current = true;
       if (timerRef.current) clearTimeout(timerRef.current);
     };
-  }, [workflowId, fetchFullWorkflow]);
+  }, [workflowId, fetchFullWorkflow, pollEpoch]);
 
   const refresh = useCallback(async () => {
     await fetchFullWorkflow();
   }, [fetchFullWorkflow]);
+
+  const resumePolling = useCallback(() => {
+    consecutiveErrorsRef.current = 0;
+    setError(null);
+    setPollEpoch((epoch) => epoch + 1);
+  }, []);
 
   return {
     executionState,
@@ -117,6 +135,7 @@ export function useWorkflowStatus(workflowId: string) {
     workflow,
     error,
     refresh,
+    resumePolling,
     setWorkflow,
     isTerminal,
   };

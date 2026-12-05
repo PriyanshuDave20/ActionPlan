@@ -1,6 +1,6 @@
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import boto3
@@ -11,6 +11,7 @@ from app.models.workflow import WorkflowState, WorkflowExecutionState
 
 _PRIMARY_KEY = "workflow_id"
 _EXECUTION_LOCK_KEY = "execution_lock"
+_NOT_FOUND_CODES = {"ResourceNotFoundException"}
 
 
 def _floats_to_decimal(value):
@@ -28,6 +29,16 @@ def _floats_to_decimal(value):
     return value
 
 
+def _is_not_found(error: ClientError) -> bool:
+    """True only when the error means 'the item/table does not exist'.
+
+    Any other ClientError (provisioned throughput, throttling, auth,
+    network-derived 5xx) is transient: callers must see it raised so jobs
+    are retried by SQS instead of being silently dropped as 'missing'.
+    """
+    return error.response.get("Error", {}).get("Code") in _NOT_FOUND_CODES
+
+
 class DynamoDBMemoryStore:
     """AWS DynamoDB-backed memory store."""
 
@@ -37,9 +48,11 @@ class DynamoDBMemoryStore:
         table_name: str,
         *,
         endpoint_url: str | None = None,
+        claim_stale_seconds: int = 300,
     ) -> None:
         self.table_name = table_name
         self.region_name = region_name
+        self.claim_stale_seconds = claim_stale_seconds
         client_kwargs = {"region_name": region_name}
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
@@ -50,8 +63,11 @@ class DynamoDBMemoryStore:
         existing = None
         try:
             existing = self.dynamodb.Table(table_name=self.table_name).table_status
-        except ClientError:
-            existing = None
+        except ClientError as error:
+            if _is_not_found(error):
+                existing = None
+            else:
+                raise
         if existing is not None:
             return
         try:
@@ -65,8 +81,10 @@ class DynamoDBMemoryStore:
                 ],
                 BillingMode="PAY_PER_REQUEST",
             )
-        except ClientError:
-            pass
+        except ClientError as error:
+            # Table already created by a concurrent start-up is fine.
+            if not _is_not_found(error) and error.response.get("Error", {}).get("Code") != "ResourceInUseException":
+                raise
 
     def save_workflow(self, workflow: WorkflowState) -> None:
         payload = workflow.model_dump(mode="json")
@@ -76,8 +94,10 @@ class DynamoDBMemoryStore:
     def get_workflow(self, workflow_id: str) -> WorkflowState | None:
         try:
             response = self.table.get_item(Key={_PRIMARY_KEY: workflow_id})
-        except ClientError:
-            return None
+        except ClientError as error:
+            if _is_not_found(error):
+                return None
+            raise
         item = response.get("Item")
         if not item:
             return None
@@ -111,8 +131,10 @@ class DynamoDBMemoryStore:
     def get_long_term_memory(self, key: str) -> str | None:
         try:
             response = self.table.get_item(Key={_PRIMARY_KEY: f"memory::{key}"})
-        except ClientError:
-            return None
+        except ClientError as error:
+            if _is_not_found(error):
+                return None
+            raise
         item = response.get("Item")
         if not item:
             return None
@@ -126,47 +148,96 @@ class DynamoDBMemoryStore:
 
         return _to_summary(workflows[0])
 
-    def claim_workflow_for_execution(self, workflow_id: str, worker_id: str) -> WorkflowState | None:
-        """Atomically claim a workflow for execution using optimistic locking.
-        
-        Only claims workflows in QUEUED state. Returns the workflow if successful,
-        None if the workflow doesn't exist, isn't queued, or was already claimed.
+    def set_idempotency_key(self, key: str, workflow_id: str) -> bool:
+        """Atomically claim an idempotency key; False when it already exists.
+
+        The item's primary key is ``idempotency::<key>``; the referenced
+        workflow is stored in ``target_workflow_id`` (the item must not
+        carry a ``workflow_id`` attribute, which IS the table's primary
+        key — a duplicate dict key would clobber the idempotency partition
+        and collide with real workflow records).
         """
         try:
-            response = self.table.get_item(Key={_PRIMARY_KEY: workflow_id})
-        except ClientError:
-            return None
+            self.table.put_item(
+                Item={
+                    _PRIMARY_KEY: f"idempotency::{key}",
+                    "idempotency_key": key,
+                    "target_workflow_id": workflow_id,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                ConditionExpression="attribute_not_exists(workflow_id)",
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def get_idempotency_workflow_id(self, key: str) -> str | None:
+        try:
+            response = self.table.get_item(Key={_PRIMARY_KEY: f"idempotency::{key}"})
+        except ClientError as error:
+            if _is_not_found(error):
+                return None
+            raise
         item = response.get("Item")
         if not item:
             return None
-        
-        workflow = WorkflowState.model_validate(item)
-        
-        # Only claim workflows that are queued
-        if workflow.execution_state != WorkflowExecutionState.QUEUED:
-            return None
-        
-        # Try to claim using conditional update
+        return item.get("target_workflow_id")
+
+    def claim_workflow_for_execution(self, workflow_id: str, worker_id: str) -> WorkflowState | None:
+        """Atomically claim a workflow for execution.
+
+        Claims QUEUED workflows. Also takes over RUNNING workflows whose
+        claim has gone stale (older than ``claim_stale_seconds`` or missing
+        ``claimed_at`` entirely — the legacy/worker-crashed case), so a
+        worker that died mid-run never bricks a workflow.
+
+        Returns the claimed workflow, None when the record doesn't exist or
+        a fresh claim is held. Each successful claim increments
+        ``execution_attempts`` and stamps ``claimed_at``/``execution_lock``.
+        """
+        now = datetime.now(timezone.utc)
+        stale_cutoff = (now - timedelta(seconds=self.claim_stale_seconds)).isoformat()
         try:
-            self.table.update_item(
+            response = self.table.update_item(
                 Key={_PRIMARY_KEY: workflow_id},
-                UpdateExpression="SET execution_state = :running, execution_lock = :lock, updated_at = :now",
-                ConditionExpression="execution_state = :queued AND (attribute_not_exists(execution_lock) OR execution_lock = :lock)",
+                UpdateExpression=(
+                    "SET execution_state = :running, execution_lock = :lock, "
+                    "claimed_at = :now, updated_at = :now, "
+                    "execution_attempts = if_not_exists(execution_attempts, :zero) + :one"
+                ),
+                ConditionExpression=(
+                    "execution_state = :queued OR ("
+                    "execution_state = :running AND ("
+                    "attribute_not_exists(claimed_at) OR claimed_at < :cutoff))"
+                ),
                 ExpressionAttributeValues={
                     ":running": WorkflowExecutionState.RUNNING.value,
                     ":queued": WorkflowExecutionState.QUEUED.value,
                     ":lock": worker_id,
-                    ":now": datetime.now(timezone.utc).isoformat(),
+                    ":now": now.isoformat(),
+                    ":cutoff": stale_cutoff,
+                    ":zero": 0,
+                    ":one": 1,
                 },
                 ReturnValues="ALL_NEW",
             )
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code == "ConditionalCheckFailedException":
+                return None
+            if _is_not_found(error):
                 return None
             raise
-        
-        # Fetch the updated workflow
-        return self.get_workflow(workflow_id)
+
+        attributes = response.get("Attributes", {})
+        try:
+            return WorkflowState.model_validate(attributes)
+        except Exception:
+            # ALL_NEW should always be a valid workflow record; fall back to
+            # a plain read rather than failing the claim we just made.
+            return self.get_workflow(workflow_id)
 
 
 def create_memory_store(settings: Settings):
@@ -175,11 +246,15 @@ def create_memory_store(settings: Settings):
         return DynamoDBMemoryStore(
             region_name=settings.aws_region,
             table_name=settings.dynamodb_table_name,
+            claim_stale_seconds=settings.execution_claim_stale_seconds,
         )
     if backend == "local":
         from app.memory.local import LocalMemoryStore
 
-        return LocalMemoryStore(settings.data_dir)
+        return LocalMemoryStore(
+            settings.data_dir,
+            claim_stale_seconds=settings.execution_claim_stale_seconds,
+        )
     raise ValueError(f"Unsupported MEMORY_BACKEND: {backend}. Use dynamodb or local.")
 
 

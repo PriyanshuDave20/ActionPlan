@@ -8,11 +8,23 @@ from app.agent.graph import build_graph
 from app.agent.project_view import build_project_overview
 from app.agent.state import AgentState
 from app.memory.interface import MemoryInterface
-from app.models.work_request import WorkRequestInput
-from app.models.workflow import WorkflowState, WorkflowSummary, WorkflowExecutionState
+from app.models.work_request import WorkRequestInput, compile_work_request
+from app.models.workflow import (
+    WorkflowState,
+    WorkflowSummary,
+    WorkflowExecutionState,
+    utc_now,
+)
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+# Maximum claim cycles per workflow before execution is marked terminally
+# FAILED. Keep in sync with the queue's maxReceiveCount (3): each retry
+# redelivery consumes one receive, so a workflow that fails on every
+# attempt is declared exhausted on the last delivery instead of ending up
+# in the dead-letter queue as a silent surprise.
+MAX_EXECUTION_ATTEMPTS = 3
 
 
 class WorkflowNotFoundError(RuntimeError):
@@ -21,6 +33,14 @@ class WorkflowNotFoundError(RuntimeError):
 
 class EnqueueError(RuntimeError):
     """The workflow could not be queued for background execution."""
+
+
+class WorkflowExecutionExhausted(RuntimeError):
+    """Execution failed on every allowed attempt; the workflow is terminally FAILED."""
+
+
+class WorkflowBusyError(RuntimeError):
+    """The workflow is queued or running and cannot be modified right now."""
 
 
 def _project_title(payload: WorkRequestInput) -> str:
@@ -56,9 +76,11 @@ class AgentService:
         self.graph = build_graph(llm, retriever, memory)
         self._worker_id = f"worker-{uuid4().hex[:8]}"
 
+    # -- creation --------------------------------------------------
+
     def create_workflow(self, goal_or_input: str | WorkRequestInput) -> WorkflowState:
         """Create a new workflow in QUEUED state and return it immediately.
-        
+
         The actual execution will be triggered asynchronously via the queue worker.
         """
         if isinstance(goal_or_input, str):
@@ -68,22 +90,24 @@ class AgentService:
 
         title = _project_title(payload)
         workflow_id = _generate_workflow_id(title)
-        
-        # Create workflow in QUEUED state
+
+        # Create workflow in QUEUED state, persisting the full request so
+        # the record is self-contained (the worker can also rebuild the
+        # payload without the queue message).
         workflow = WorkflowState(
             workflow_id=workflow_id,
             project_title=title,
             original_goal=payload.goal,
-            work_request=None,  # Will be populated during execution
+            work_request=compile_work_request(payload),
             execution_state=WorkflowExecutionState.QUEUED,
         )
-        
+
         # Save the workflow to memory
         self.memory.save_workflow(workflow)
-        
+
         # Trigger async execution (will be handled by queue worker)
         self._trigger_async_execution(workflow_id=workflow.workflow_id, payload=payload)
-        
+
         return workflow
 
     def create_workflow_sync(self, goal_or_input: str | WorkRequestInput) -> WorkflowState:
@@ -95,18 +119,17 @@ class AgentService:
 
         title = _project_title(payload)
         workflow_id = _generate_workflow_id(title)
-        
-        # Create workflow in QUEUED state
+
         workflow = WorkflowState(
             workflow_id=workflow_id,
             project_title=title,
             original_goal=payload.goal,
-            work_request=None,
+            work_request=compile_work_request(payload),
             execution_state=WorkflowExecutionState.QUEUED,
         )
-        
+
         self.memory.save_workflow(workflow)
-        
+
         # Execute synchronously
         return self._execute_workflow_sync(workflow_id, payload)
 
@@ -144,11 +167,43 @@ class AgentService:
         def execute_in_background():
             try:
                 self._execute_workflow_sync(workflow_id, payload)
-            except Exception as exc:
+            except Exception:
                 logger.exception("Background execution failed for %s", workflow_id)
 
         thread = threading.Thread(target=execute_in_background, daemon=True)
         thread.start()
+
+    def _enqueue_resumption(self, workflow: WorkflowState, message: dict) -> WorkflowState | None:
+        """Re-queue a terminal workflow for another async pass (continue/rebuild).
+
+        Persists the record as QUEUED before enqueueing (same ordering as
+        creation) and returns the queued copy. Returns None when no queue is
+        configured so the caller can execute inline. On enqueue failure the
+        prior record is restored and EnqueueError is raised — unlike creation,
+        a failed resume must not destroy the completed workflow.
+        """
+        settings = get_settings()
+        queue_url = settings.workflow_queue_url
+        if not queue_url:
+            return None
+
+        queued = workflow.model_copy(deep=True)
+        queued.execution_state = WorkflowExecutionState.QUEUED
+        queued.execution_error = None
+        queued.execution_lock = None
+        queued.claimed_at = None
+        queued.version = workflow.version + 1
+        queued.updated_at = utc_now()
+        self.memory.save_workflow(queued)
+
+        try:
+            message_id = _send_workflow_job(queue_url, settings.aws_region, message)
+        except Exception as exc:
+            logger.error("Failed to enqueue resumption for %s: %s", workflow.workflow_id, exc)
+            self.memory.save_workflow(workflow)
+            raise EnqueueError(f"Failed to enqueue workflow: {exc}") from exc
+        logger.info("Queued resumption for %s (MessageId=%s)", workflow.workflow_id, message_id)
+        return queued
 
     def _persist_failure(self, workflow_id: str, goal: str, error: str) -> None:
         """Persist a terminal FAILED state with a safe error description."""
@@ -163,101 +218,12 @@ class AgentService:
         workflow.execution_error = error
         self.memory.save_workflow(workflow)
 
-    def _execute_claimed(self, workflow_id: str, payload: WorkRequestInput, claimed: WorkflowState) -> WorkflowState:
-        """Run the graph for an already-claimed workflow and persist the outcome.
+    # -- execution -------------------------------------------------
 
-        COMPLETED is written only after the graph succeeds; any execution
-        error is persisted as FAILED (with the message) before re-raising so
-        the workflow never gets stuck in RUNNING.
-        """
-        initial_state = {
-            "workflow_id": workflow_id,
-            "project_title": _project_title(payload),
-            "original_goal": payload.goal,
-            "work_request_input": payload,
-            "incoming_completed_task_ids": [],
-            "completed_tasks": [],
-            "plan_revision_count": 0,
-            "execution_metadata": dict(claimed.execution_metadata or {}),
-        }
-
-        try:
-            result = self.graph.invoke(initial_state)
-        except Exception as exc:
-            logger.exception("Workflow %s execution failed", workflow_id)
-            self._persist_failure(workflow_id, payload.goal, str(exc))
-            raise
-
-        workflow = self._to_workflow_state(result)
-        workflow.execution_state = (
-            WorkflowExecutionState.NEEDS_REVIEW
-            if result.get("execution_metadata", {}).get("plan_failed")
-            else WorkflowExecutionState.COMPLETED
-        )
-        # The graph's memory node replaces execution_metadata with a minimal
-        # dict; keep any user-added entries (e.g. ingested documents).
-        workflow.execution_metadata = {
-            **claimed.execution_metadata,
-            **workflow.execution_metadata,
-        }
-        # COMPLETED is durable only once this save succeeds.
-        self.memory.save_workflow(workflow)
-        return workflow
-
-    def _execute_workflow_sync(self, workflow_id: str, payload: WorkRequestInput) -> WorkflowState:
-        """Claim and execute a workflow synchronously (local/testing path)."""
-        claimed = self.memory.claim_workflow_for_execution(workflow_id, self._worker_id)
-        if not claimed:
-            raise RuntimeError(f"Could not claim workflow {workflow_id} for execution")
-        return self._execute_claimed(workflow_id, payload, claimed)
-
-    def execute_queued_workflow(
-        self,
-        workflow_id: str,
-        payload: WorkRequestInput | None = None,
-    ) -> WorkflowState | None:
-        """Execute a queued workflow (called by the SQS worker).
-
-        Uses the complete request payload delivered with the queue message
-        when available; falls back to the persisted ``work_request`` so no
-        user-provided field (people, deadline, priority, constraints,
-        resources, success criteria) is silently discarded.
-
-        Returns the completed workflow, or ``None`` when the workflow could
-        not be claimed (duplicate delivery / already running) — an idempotent
-        skip. Raises :class:`WorkflowNotFoundError` for a missing record so
-        the worker can treat it as a permanent failure instead of leaving a
-        message to retry forever.
-        """
-        workflow = self.memory.get_workflow(workflow_id)
-        if workflow is None:
-            raise WorkflowNotFoundError(f"Workflow {workflow_id} not found in persistent memory.")
-
-        if payload is None:
-            request = workflow.work_request
-            payload = WorkRequestInput(
-                title=workflow.project_title,
-                goal=workflow.original_goal,
-                people_involved=request.people if request else [],
-                deadline=request.deadline if request else None,
-                priority=request.priority if request else "medium",
-                current_status=request.current_status if request else None,
-                constraints=request.constraints if request else [],
-                resources=request.resources if request else [],
-                success_criteria=request.success_criteria if request else [],
-            )
-
-        claimed = self.memory.claim_workflow_for_execution(workflow_id, self._worker_id)
-        if not claimed:
-            # Duplicate SQS delivery or another worker holds the claim.
-            logger.info("Workflow %s not claimable (not QUEUED); skipping.", workflow_id)
-            return None
-        return self._execute_claimed(workflow_id, payload, claimed)
-
-    def rebuild_workflow(self, workflow: WorkflowState) -> WorkflowState:
-        """Re-run analysis for an existing workflow, preserving its identity and attachments."""
+    def _payload_from_record(self, workflow: WorkflowState) -> WorkRequestInput:
+        """Rebuild the validated request from the persisted record."""
         request = workflow.work_request
-        payload = WorkRequestInput(
+        return WorkRequestInput(
             title=workflow.project_title,
             goal=workflow.original_goal,
             people_involved=request.people if request else [],
@@ -268,55 +234,237 @@ class AgentService:
             resources=request.resources if request else [],
             success_criteria=request.success_criteria if request else [],
         )
-        result = self.graph.invoke({
-            "workflow_id": workflow.workflow_id,
-            "project_title": workflow.project_title,
-            "original_goal": workflow.original_goal,
+
+    def _run_initial_graph(self, payload: WorkRequestInput, claimed: WorkflowState) -> AgentState:
+        initial_state = {
+            "workflow_id": claimed.workflow_id,
+            "project_title": _project_title(payload),
+            "original_goal": payload.goal,
             "work_request_input": payload,
             "incoming_completed_task_ids": [],
-            "completed_tasks": workflow.completed_tasks,
-            "execution_metadata": workflow.execution_metadata,
-        })
-        rebuilt = self._to_workflow_state(result)
-        rebuilt.execution_state = WorkflowExecutionState.COMPLETED
-        # The graph's final memory node replaces execution_metadata with a
-        # minimal dict, which drops the ingested-documents list and other
-        # user-added entries. Restore them so the UI keeps showing documents.
-        rebuilt.execution_metadata = {
-            **workflow.execution_metadata,
-            **rebuilt.execution_metadata,
+            "completed_tasks": [],
+            "plan_revision_count": 0,
+            "execution_metadata": dict(claimed.execution_metadata or {}),
         }
-        # The graph's memory node already wrote a QUEUED-defaulted copy to
-        # the durable store while invoking. This must be the final write so
-        # the status endpoint reports COMPLETED instead of QUEUED.
-        self.memory.save_workflow(rebuilt)
-        return rebuilt
+        return self.graph.invoke(initial_state)
+
+    def _run_continue_graph(self, claimed: WorkflowState, completed_task_ids: list[str]) -> AgentState:
+        state = self._to_agent_state(claimed)
+        state["incoming_completed_task_ids"] = list(completed_task_ids)
+        return self.graph.invoke(state)
+
+    def _run_rebuild_graph(self, claimed: WorkflowState) -> AgentState:
+        # Rebuild = full re-analysis. Start from a minimal state (identity,
+        # request, completed tasks) so regenerated nodes — notably document
+        # understanding, which reuses any pre-existing project_specification
+        # — actually run against the current document/evidence context
+        # instead of reusing stale analysis from the previous pass.
+        state: AgentState = {
+            "workflow_id": claimed.workflow_id,
+            "project_title": claimed.project_title,
+            "original_goal": claimed.original_goal,
+            "work_request_input": self._payload_from_record(claimed),
+            "incoming_completed_task_ids": [],
+            "completed_tasks": claimed.completed_tasks,
+            "execution_metadata": dict(claimed.execution_metadata or {}),
+        }
+        return self.graph.invoke(state)
+
+    def _persist_outcome(self, claimed: WorkflowState, result: AgentState) -> WorkflowState:
+        """Persist the terminal outcome of a successful graph run."""
+        workflow = self._to_workflow_state(result)
+        workflow.execution_state = (
+            WorkflowExecutionState.NEEDS_REVIEW
+            if (result.get("execution_metadata") or {}).get("plan_failed")
+            else WorkflowExecutionState.COMPLETED
+        )
+        # The graph's memory node replaces execution_metadata with a minimal
+        # dict; keep any user-added entries (e.g. ingested documents).
+        workflow.execution_metadata = {
+            **(claimed.execution_metadata or {}),
+            **(workflow.execution_metadata or {}),
+        }
+        workflow.version = claimed.version + 1
+        workflow.execution_error = None
+        workflow.execution_lock = None
+        workflow.claimed_at = None
+        # COMPLETED is durable only once this save succeeds.
+        self.memory.save_workflow(workflow)
+        return workflow
+
+    def _handle_execution_failure(self, claimed: WorkflowState, exc: Exception) -> None:
+        """Persist failure state and decide retry vs terminal exhaustion.
+
+        While attempts remain, the record is re-queued (error preserved, lock
+        released) so the SQS redelivery can re-claim and re-run it. Once
+        MAX_EXECUTION_ATTEMPTS is reached the record becomes terminally FAILED
+        and WorkflowExecutionExhausted is raised so the worker acknowledges
+        the message instead of letting it retry pointlessly.
+        """
+        attempts = claimed.execution_attempts or 0
+        retry = claimed.model_copy(deep=True)
+        retry.execution_lock = None
+        retry.claimed_at = None
+        retry.version = claimed.version + 1
+        retry.updated_at = utc_now()
+        retry.execution_error = str(exc)
+        if attempts >= MAX_EXECUTION_ATTEMPTS:
+            logger.error(
+                "Workflow %s failed on all %d attempts: %s",
+                claimed.workflow_id, attempts, exc,
+            )
+            retry.execution_state = WorkflowExecutionState.FAILED
+            self.memory.save_workflow(retry)
+            raise WorkflowExecutionExhausted(
+                f"Workflow {claimed.workflow_id} failed after {attempts} attempts: {exc}"
+            ) from exc
+        logger.warning(
+            "Workflow %s failed (attempt %d/%d); requeued for retry: %s",
+            claimed.workflow_id, attempts, MAX_EXECUTION_ATTEMPTS, exc,
+        )
+        retry.execution_state = WorkflowExecutionState.QUEUED
+        self.memory.save_workflow(retry)
+
+    def _execute_workflow_sync(self, workflow_id: str, payload: WorkRequestInput) -> WorkflowState:
+        """Claim and execute a workflow synchronously (local/testing path)."""
+        claimed = self.memory.claim_workflow_for_execution(workflow_id, self._worker_id)
+        if not claimed:
+            raise RuntimeError(f"Could not claim workflow {workflow_id} for execution")
+        return self._run_claimed(claimed, payload=payload)
+
+    def _run_claimed(
+        self,
+        claimed: WorkflowState,
+        payload: WorkRequestInput | None = None,
+        completed_task_ids: list[str] | None = None,
+        mode: str = "execute",
+    ) -> WorkflowState:
+        """Run the graph for an already-claimed workflow and persist the outcome."""
+        try:
+            if mode == "rebuild":
+                result = self._run_rebuild_graph(claimed)
+            elif completed_task_ids is not None:
+                result = self._run_continue_graph(claimed, completed_task_ids)
+            else:
+                result = self._run_initial_graph(payload, claimed)
+        except Exception as exc:
+            logger.exception("Workflow %s execution failed", claimed.workflow_id)
+            self._handle_execution_failure(claimed, exc)
+            raise
+        return self._persist_outcome(claimed, result)
+
+    def execute_queued_workflow(
+        self,
+        workflow_id: str,
+        payload: WorkRequestInput | None = None,
+        completed_task_ids: list[str] | None = None,
+        mode: str = "execute",
+    ) -> WorkflowState | None:
+        """Execute a queued workflow (called by the SQS worker).
+
+        Uses the complete request payload delivered with the queue message
+        when available; falls back to the persisted ``work_request`` so no
+        user-provided field (people, deadline, priority, constraints,
+        resources, success criteria) is silently discarded.
+
+        ``mode`` selects the graph pass: ``execute`` (initial or continue via
+        ``completed_task_ids``) or ``rebuild`` (full reassessment).
+
+        Returns the completed workflow, or ``None`` when the workflow could
+        not be claimed (duplicate delivery / fresh claim held elsewhere) — an
+        idempotent skip. Raises :class:`WorkflowNotFoundError` for a missing
+        record so the worker can treat it as a permanent failure instead of
+        leaving a message to retry forever, and
+        :class:`WorkflowExecutionExhausted` when all attempts were consumed.
+        """
+        workflow = self.memory.get_workflow(workflow_id)
+        if workflow is None:
+            raise WorkflowNotFoundError(f"Workflow {workflow_id} not found in persistent memory.")
+
+        if payload is None:
+            payload = self._payload_from_record(workflow)
+
+        claimed = self.memory.claim_workflow_for_execution(workflow_id, self._worker_id)
+        if not claimed:
+            # Duplicate SQS delivery or another worker holds a fresh claim.
+            logger.info("Workflow %s not claimable; skipping.", workflow_id)
+            return None
+        return self._run_claimed(claimed, payload=payload, completed_task_ids=completed_task_ids, mode=mode)
+
+    # -- resumption (continue / rebuild) ---------------------------
 
     def continue_workflow(
         self,
         workflow_id: str | WorkflowState,
         completed_task_ids: list[str] | None = None,
     ) -> WorkflowState | None:
+        """Resume a terminal workflow with newly completed task ids.
+
+        With a queue configured the work is enqueued and the QUEUED record is
+        returned immediately; without one (local dev) the graph runs inline.
+        Raises :class:`WorkflowBusyError` when the workflow is queued/running,
+        and :class:`EnqueueError` when queueing fails (the record keeps its
+        prior terminal state in that case).
+        """
         if isinstance(workflow_id, str):
             workflow = self.memory.get_workflow(workflow_id)
             if workflow is None:
                 return None
         else:
             workflow = workflow_id
-        state = self._to_agent_state(workflow)
-        state["incoming_completed_task_ids"] = list(completed_task_ids or [])
-        result = self.graph.invoke(state)
-        continued = self._to_workflow_state(result)
-        # The graph's memory node wrote a QUEUED-defaulted copy to the
-        # durable store; persist the corrected state so polling never sees
-        # a regressed workflow. Preserve user-added metadata the same way.
-        continued.execution_state = workflow.execution_state
-        continued.execution_metadata = {
-            **workflow.execution_metadata,
-            **continued.execution_metadata,
-        }
-        self.memory.save_workflow(continued)
-        return continued
+
+        if workflow.execution_state in (WorkflowExecutionState.QUEUED, WorkflowExecutionState.RUNNING):
+            raise WorkflowBusyError(
+                f"Workflow {workflow.workflow_id} is {workflow.execution_state.value}; "
+                "wait for the current execution to finish."
+            )
+
+        task_ids = list(completed_task_ids or [])
+        queued = self._enqueue_resumption(
+            workflow,
+            {"workflow_id": workflow.workflow_id, "completed_task_ids": task_ids},
+        )
+        if queued is not None:
+            return queued
+        return self._resume_inline(workflow, task_ids, mode="execute")
+
+    def rebuild_workflow(self, workflow: WorkflowState) -> WorkflowState:
+        """Re-run analysis for an existing workflow, preserving its identity and attachments.
+
+        Async when a queue is configured; inline otherwise. Same error
+        contract as :meth:`continue_workflow`.
+        """
+        if workflow.execution_state in (WorkflowExecutionState.QUEUED, WorkflowExecutionState.RUNNING):
+            raise WorkflowBusyError(
+                f"Workflow {workflow.workflow_id} is {workflow.execution_state.value}; "
+                "wait for the current execution to finish."
+            )
+
+        queued = self._enqueue_resumption(
+            workflow,
+            {"workflow_id": workflow.workflow_id, "mode": "rebuild"},
+        )
+        if queued is not None:
+            return queued
+        return self._resume_inline(workflow, [], mode="rebuild")
+
+    def _resume_inline(self, workflow: WorkflowState, completed_task_ids: list[str], mode: str) -> WorkflowState:
+        """Synchronous continue/rebuild: requeue, claim, run, persist."""
+        queued = workflow.model_copy(deep=True)
+        queued.execution_state = WorkflowExecutionState.QUEUED
+        queued.execution_error = None
+        queued.execution_lock = None
+        queued.claimed_at = None
+        queued.version = workflow.version + 1
+        queued.updated_at = utc_now()
+        self.memory.save_workflow(queued)
+
+        claimed = self.memory.claim_workflow_for_execution(queued.workflow_id, self._worker_id)
+        if not claimed:
+            raise WorkflowBusyError(
+                f"Workflow {queued.workflow_id} could not be claimed for execution."
+            )
+        return self._run_claimed(claimed, completed_task_ids=completed_task_ids, mode=mode)
 
     def get_workflow(self, workflow_id: str) -> WorkflowState | None:
         return self.memory.get_workflow(workflow_id)

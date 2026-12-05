@@ -150,13 +150,16 @@ Artifacts:
 - `backend/requirements.txt` — pinned runtime dependencies (includes mangum)
 - `backend/.dockerignore` — keeps secrets, tests, scripts, documents, and data
   out of the image
-- `backend/buildspec.yml` — CodeBuild build specification
+- `buildspec.yml` — CodeBuild build specification (repo root)
 - `backend/scripts/deploy_lambda.ps1` — starts CodeBuild build, pushes image to ECR,
   updates the Lambda function
 - `backend/infra/lambda/cloudformation-serverless.yaml` — CFN stack for the ECR repository,
   IAM execution role, Lambda function, CodeBuild project, CodeBuild IAM role, and CloudWatch log group
-- `backend/scripts/cloud_smoke_test.py` — contract smoke test against any
+- `backend/scripts/cloud_smoke_test.py` — async-lifecycle smoke test against any
   deployed base URL (`BACKEND_API_URL`)
+- `backend/scripts/configure_async.ps1` — wires the existing API Lambda to the
+  async queue (grants `sqs:SendMessage` on the role, merges `WORKFLOW_QUEUE_URL`
+  into the function environment)
 - `backend/scripts/measure_goals_latency.py` — measures real POST /goals
   latency by phase (LLM, embeddings, Zilliz, DynamoDB, full graph)
 
@@ -185,20 +188,49 @@ Deployment steps:
 
    ```powershell
    set-location backend
-   .\scripts\deploy_lambda.ps1 -FunctionName workplace-operations-agent `
+   .\scripts\deploy_lambda.ps1 -FunctionName ActionPlan `
      -LambdaRoleArn arn:aws:iam::<account-id>:role/workplace-operations-lambda-role
    ```
 
    This starts a CodeBuild build that clones the repository, builds the
    Docker image using `Dockerfile.lambda`, pushes it to ECR, and updates
    the Lambda function to the new image. No local Docker is required.
-5. Create an API Gateway HTTP API targeting the function (`$default` stage).
-   The integration type is Lambda proxy. API Gateway HTTP API enforces a
-   30-second integration timeout.
-6. In the Amplify console for the frontend, set
+5. Deploy the serverless stack (SQS queues, worker Lambda, HTTP API):
+
+   ```powershell
+   aws cloudformation deploy --region us-east-2 --stack-name workplace-operations-serverless ^
+     --template-file infra/lambda/cloudformation-serverless.yaml ^
+     --parameter-overrides ExistingFunctionName=ActionPlan ^
+     --capabilities CAPABILITY_NAMED_IAM
+   ```
+
+   The stack creates the workflow queue + DLQ, the `ActionPlanWorker`
+   Lambda (same ECR image, entrypoint `worker_handler.handler`), the SQS
+   event source mapping, and an HTTP API proxying the existing
+   `ActionPlan` function.
+6. Wire the API Lambda to the async queue:
+
+   ```powershell
+   .\scripts\configure_async.ps1 -FunctionName ActionPlan
+   ```
+
+   This grants the function's execution role `sqs:SendMessage` on the
+   workflow queue and merges `WORKFLOW_QUEUE_URL` into its environment
+   (idempotent; never removes other variables). Without it, `POST /goals`
+   falls back to an in-process thread that dies with the Lambda, leaving
+   workflows stuck `queued`.
+
+   If the worker image predates the queue wiring, refresh it too:
+
+   ```powershell
+   aws lambda update-function-code --function-name ActionPlanWorker `
+     --image-uri <account-id>.dkr.ecr.us-east-2.amazonaws.com/workplace-operations-agent:latest
+   ```
+7. In the Amplify console for the frontend, set
    `VITE_API_BASE_URL=https://<api-id>.execute-api.us-east-2.amazonaws.com`
    and redeploy. Set the Lambda `FRONTEND_ORIGIN` to the Amplify URL.
-7. Smoke test the deployed URL:
+8. Smoke test the deployed URL (verifies the full async lifecycle —
+   create, poll to terminal, continue, re-poll):
 
    ```powershell
    $env:BACKEND_API_URL = "https://<api-id>.execute-api.us-east-2.amazonaws.com"
@@ -219,35 +251,59 @@ secrets and Cloud-specific values must be set on the deployed function:
   `LANGCHAIN_PROJECT`
 - Memory: `MEMORY_BACKEND=dynamodb`, `DYNAMODB_TABLE_NAME=ActionPlanner`,
   `AWS_REGION=us-east-2`
-- Lambda-only: `DATA_DIR=/tmp/data` (Lambda's writeable storage), and
-  `FRONTEND_ORIGIN=https://<amplify-app>.amplifyapp.com` for browser CORS
+- Lambda-only: `DATA_DIR=/tmp/data` (Lambda's writeable storage),
+  `FRONTEND_ORIGIN=https://<amplify-app>.amplifyapp.com` for browser CORS,
+  and `WORKFLOW_QUEUE_URL` (workflow SQS queue URL — set by
+  `configure_async.ps1`; when unset the API falls back to inline
+  execution, which is unsuitable for Lambda)
 
 No AWS credentials belong in the environment — the execution role grants the
-function access to DynamoDB. Lambda runs with 2048 MB memory and a 60-second
-timeout; ephemeral storage defaults to 1024 MB.
+function access to DynamoDB and the workflow queue. The API Lambda and the
+worker are configured via the serverless stack: the worker runs with
+2048 MB memory, a 300 s timeout, and 1024 MB ephemeral storage.
 
-### Latency and the 30-second API Gateway ceiling
+### Asynchronous execution (SQS + worker Lambda)
 
-`POST /goals` runs the full LangGraph workflow synchronously (multiple typed
-LLM calls plus embeddings + Zilliz retrieval). Measured against the real cloud
-stack, a single NVIDIA LLM analysis call alone took over 120 seconds (it
-timed out at the provider's configured 120 s timeout). This far exceeds the
-30 s integration timeout of API Gateway HTTP API, so a fully synchronous
-serverless deployment cannot serve `POST /goals` end to end today.
+The full LangGraph workflow takes minutes (LLM analysis calls alone can run
+120 s+), which cannot fit inside API Gateway's ~29 s integration timeout.
+Execution is therefore asynchronous end to end:
 
-Options to move beyond the 30 s ceiling (not implemented here):
+- `POST /goals` persists the workflow as `queued` (with the full request),
+  enqueues `{workflow_id, payload}` to SQS, and returns `201` immediately.
+- `ActionPlanWorker` (same container image, entrypoint `worker_handler.handler`)
+  receives the message, claims the record, runs the graph, and persists the
+  terminal state. The API stays out of the execution path.
+- The frontend (and `cloud_smoke_test.py`) poll the lightweight
+  `GET /goals/{id}/status` endpoint every few seconds until the workflow
+  reaches `completed` / `failed` / `needs_review`, then fetch the full
+  workflow once.
+- `POST /goals/{id}/continue` and `POST /workflows/{id}/refresh` also enqueue
+  (`{workflow_id, completed_task_ids}` / `{workflow_id, mode: "rebuild"}`)
+  instead of running the graph inline; `?sync=true` on `POST /goals` and
+  local dev (no `WORKFLOW_QUEUE_URL`) keep an inline fallback for tests.
 
-- Front the API with a small orchestration endpoint: `POST /goals` returns
-  `202 Accepted` immediately with a `workflow_id` and a status URL, then a
-  background executor (e.g. SQS + a second worker Lambda, Step Functions, or
-  EventBridge) builds the workflow. The frontend polls or subscribes.
-- The graph nodes that call the LLM/embeddings are independent per workflow,
-  so the plan build can be moved fully off the request path.
-- API Gateway REST APIs also cap integration timeouts; a separate
-  asynchronous execution path is required either way.
+**Retry policy.** A failed graph execution re-queues the record (error
+preserved, lock released) and reports a batch item failure so SQS
+redelivers. After `MAX_EXECUTION_ATTEMPTS = 3` failed deliveries the record
+becomes terminally `failed` and the worker acknowledges the message —
+aligned with the queue's `maxReceiveCount: 3`; the DLQ catches
+infrastructure-level crashes only.
 
-Until an async path exists, the local/development server (uvicorn) is the
-only way to run `POST /goals` synchronously within a single HTTP request.
+**Crash recovery.** Each execution claims the record atomically
+(`execution_lock`, `claimed_at`, `execution_attempts`). A claim on a
+`running` record older than `execution_claim_stale_seconds` (300 s, coupled
+to the worker's 300 s timeout) is treated as a dead worker and taken over,
+so a Lambda that dies mid-run never bricks a workflow.
+
+**Dual-store consistency.** User edits (title, tasks, notes, decisions,
+plan revisions) are written through from the SQLite workspace to the
+durable DynamoDB record, and version numbers carry forward on read-sync,
+so worker passes never erase user edits and clients never see version
+regressions (spurious 409s).
+
+Idempotency keys are stored atomically in the shared memory store
+(DynamoDB in production), so duplicate `POST /goals` requests converge on
+the winner's workflow even across Lambda containers.
 
 ### CodeBuild costs and free-tier notes
 

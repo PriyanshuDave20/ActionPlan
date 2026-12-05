@@ -140,3 +140,59 @@ def test_task_transition_updates_overview(components):
     assert body["overview"]["status"] == "in_progress"
     assert body["overview"]["progress_percent"] == 0
     app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Durable write-through and version carry-forward
+# ---------------------------------------------------------------------------
+
+
+def test_project_title_edit_writes_through_to_durable_store(components):
+    """User edits land in both the workspace and the durable memory store."""
+    from app.memory.local import LocalMemoryStore
+
+    llm, retriever, memory, _ = components
+    client = _client(components)
+    created = client.post("/goals?sync=true", json={"goal": "Title target"}).json()
+    workflow_id = created["workflow_id"]
+
+    patched = client.patch(
+        f"/workflows/{workflow_id}",
+        json={"title": "Renamed by user", "version": created["version"]},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["project_title"] == "Renamed by user"
+
+    # The durable record (what a worker pass or fresh read would see) must
+    # reflect the edit, not the stale pre-edit copy.
+    durable = memory.get_workflow(workflow_id)
+    assert durable is not None
+    assert durable.project_title == "Renamed by user"
+    assert isinstance(memory, LocalMemoryStore)
+
+
+def test_version_carry_forward_prevents_regression(components):
+    """A durable copy older than the local edit must not drag the version
+    backwards when synced into the workspace (spurious-409 guard)."""
+    from datetime import timedelta
+
+    from app.models.workflow import WorkflowState, utc_now
+
+    llm, retriever, memory, _ = components
+    client = _client(components)
+    created = client.post("/goals?sync=true", json={"goal": "Version drift"}).json()
+    workflow_id = created["workflow_id"]
+
+    # Simulate the user having edited locally to version N+2, then the
+    # durable store being refreshed with an older-but-newer-timestamp copy
+    # (e.g. a worker save that predates the edit's wall clock).
+    stale_durable = WorkflowState.model_validate(created)
+    stale_durable.version = 1
+    stale_durable.updated_at = utc_now() + timedelta(seconds=5)
+    memory.save_workflow(stale_durable)
+
+    fetched = client.get(f"/workflows/{workflow_id}").json()
+    # The workspace copy keeps its higher version instead of regressing to 1.
+    assert fetched["version"] >= created["version"]
+    client.close()
+    app.dependency_overrides.clear()

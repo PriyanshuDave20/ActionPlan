@@ -10,6 +10,7 @@ import os
 
 from app.agent.service import (
     AgentService,
+    WorkflowExecutionExhausted,
     WorkflowNotFoundError,
 )
 from app.memory.dynamodb import create_memory_store
@@ -38,6 +39,14 @@ def _get_memory():
     global _memory_singleton
     if _memory_singleton is None:
         _memory_singleton = create_memory_store(settings)
+        # Make sure the table exists before the first execution attempt.
+        # Best-effort: an existing table is the normal case, and a transient
+        # failure here must not keep the worker from serving messages (the
+        # store raises/retries per message otherwise).
+        try:
+            _memory_singleton.ensure_table()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("ensure_table failed (continuing): %s", exc)
     return _memory_singleton
 
 
@@ -57,17 +66,22 @@ def _get_agent_service():
 def handler(event, context):
     """SQS message handler for workflow execution.
 
-    Expected message body:
+    Expected message bodies:
     {"workflow_id": "wf_xxx", "payload": {...WorkRequestInput...}}
+    {"workflow_id": "wf_xxx", "completed_task_ids": ["t1", ...]}   (resume)
+    {"workflow_id": "wf_xxx", "mode": "rebuild"}                    (reassessment)
 
     Failure policy (matches the queue's ReportBatchItemFailures +
-    redrive-to-DLQ configuration):
-    - Transient execution errors are reported via ``batchItemFailures`` so
-      SQS retries the delivery; the workflow is persisted as FAILED by the
-      service before this happens.
+    redrive-to-DLQ configuration; MAX_EXECUTION_ATTEMPTS in
+    app.agent.service mirrors maxReceiveCount):
+    - Transient execution errors are persisted as QUEUED by the service
+      (execution_error preserved) and reported via ``batchItemFailures`` so
+      SQS redelivers and the workflow is retried. Once all attempts are
+      consumed the service persists terminally FAILED and raises
+      WorkflowExecutionExhausted, which is acknowledged without retry.
     - Permanent problems (malformed message, missing workflow record) are
       acknowledged without retry — retrying could never succeed.
-    - Duplicate deliveries (workflow no longer QUEUED) are acknowledged as
+    - Duplicate deliveries (no claimable record) are acknowledged as
       idempotent skips.
     """
     records = event.get("Records", [])
@@ -99,16 +113,42 @@ def handler(event, context):
             results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": True, "error": "invalid payload"})
             continue  # permanent: acknowledge, never retry
 
-        logger.info("Processing workflow %s", workflow_id)
+        mode = body.get("mode") or "execute"
+        if mode not in ("execute", "rebuild"):
+            logger.error("Record %s has unsupported mode %r for %s", message_id, mode, workflow_id)
+            results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": True, "error": "unsupported mode"})
+            continue  # permanent: acknowledge, never retry
+
+        completed_task_ids: list[str] | None = None
+        if "completed_task_ids" in body:
+            raw_ids = body.get("completed_task_ids")
+            if isinstance(raw_ids, list) and all(isinstance(item, str) for item in raw_ids):
+                completed_task_ids = raw_ids
+            else:
+                logger.error("Record %s has invalid completed_task_ids for %s", message_id, workflow_id)
+                results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": True, "error": "invalid completed_task_ids"})
+                continue  # permanent: acknowledge, never retry
+
+        logger.info("Processing workflow %s (mode=%s)", workflow_id, mode)
 
         try:
             service = _get_agent_service()
-            result = service.execute_queued_workflow(workflow_id, payload)
+            result = service.execute_queued_workflow(
+                workflow_id,
+                payload,
+                completed_task_ids=completed_task_ids,
+                mode=mode,
+            )
         except WorkflowNotFoundError as exc:
             logger.error("Workflow %s missing from persistent memory: %s", workflow_id, exc)
             results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": True, "error": "workflow record not found"})
             continue  # permanent: acknowledge, never retry
-        except Exception as exc:  # transient execution failure (already persisted as FAILED)
+        except WorkflowExecutionExhausted as exc:
+            # All attempts consumed; the service persisted terminally FAILED.
+            logger.error("Workflow %s exhausted its execution attempts: %s", workflow_id, exc)
+            results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": True, "error": "execution attempts exhausted"})
+            continue  # permanent: acknowledge, never retry
+        except Exception as exc:  # transient execution failure (persisted as QUEUED for retry)
             logger.exception("Transient failure executing workflow %s", workflow_id)
             results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "error", "permanent": False, "error": str(exc)})
             batch_item_failures.append({"itemIdentifier": message_id})
@@ -118,8 +158,8 @@ def handler(event, context):
             logger.info("Workflow %s finished with state %s", workflow_id, result.execution_state.value)
             results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "success", "execution_state": result.execution_state.value})
         else:
-            logger.info("Workflow %s not claimable (duplicate delivery or already running); skipping.", workflow_id)
-            results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "skipped", "reason": "not_queued_or_already_running"})
+            logger.info("Workflow %s not claimable (duplicate delivery or fresh claim elsewhere); skipping.", workflow_id)
+            results.append({"workflow_id": workflow_id, "message_id": message_id, "status": "skipped", "reason": "not_claimable"})
 
     return {
         "statusCode": 200,

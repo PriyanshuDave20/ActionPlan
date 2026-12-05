@@ -86,7 +86,17 @@ class Settings(BaseSettings):
     # AWS
     aws_region: str = "us-east-2"
     dynamodb_table_name: str = "ActionPlanner"
+
+    # Async execution. WORKFLOW_QUEUE_URL enables queue-based execution; when
+    # unset (local dev) execution falls back to an in-process daemon thread.
     workflow_queue_url: str | None = None
+
+    # A RUNNING workflow whose claim is older than this many seconds is
+    # considered stale and may be taken over by another worker. Keep this
+    # >= the worker Lambda timeout (300 s) and < the queue visibility
+    # timeout (360 s); MAX_EXECUTION_ATTEMPTS mirrors the queue's
+    # maxReceiveCount (3).
+    execution_claim_stale_seconds: int = 300
 
     @property
     def resolved_llm_api_key(self) -> str | None:

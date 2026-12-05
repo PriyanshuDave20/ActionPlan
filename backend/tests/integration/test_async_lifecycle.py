@@ -18,6 +18,8 @@ import app.agent.service as service_module
 from app.agent.service import (
     AgentService,
     EnqueueError,
+    WorkflowBusyError,
+    WorkflowExecutionExhausted,
     WorkflowNotFoundError,
 )
 from app.config import Settings
@@ -204,14 +206,41 @@ def test_worker_persists_completed_after_successful_execution(queue_env):
     assert len(stored.tasks) >= 1
 
 
-def test_worker_persists_failed_on_execution_error(queue_env):
+def test_transient_execution_failure_requeues_with_error(queue_env):
     service, memory, _, order = queue_env
     workflow = service.create_workflow("Break the plan")
     workflow_id = workflow.workflow_id
 
     service.graph = ExplodingGraph()  # type: ignore[assignment]
 
+    # First delivery: the graph raises; while attempts remain the record is
+    # re-queued (error preserved, lock released) so the SQS redelivery can
+    # claim and re-run it.
     with pytest.raises(RuntimeError, match="simulated graph failure"):
+        service.execute_queued_workflow(workflow_id)
+
+    stored = memory.get_workflow(workflow_id)
+    assert stored is not None
+    assert stored.execution_state.value == "queued"
+    assert "simulated graph failure" in (stored.execution_error or "")
+    assert stored.execution_lock is None
+    assert stored.execution_attempts == 1
+
+
+def test_execution_fails_terminally_after_max_attempts(queue_env):
+    service, memory, _, order = queue_env
+    workflow = service.create_workflow("Break the plan")
+    workflow_id = workflow.workflow_id
+
+    service.graph = ExplodingGraph()  # type: ignore[assignment]
+
+    # Deliveries 1 and 2 requeue for retry; the third exhausts the retry
+    # budget and the record becomes terminally FAILED.
+    with pytest.raises(RuntimeError):
+        service.execute_queued_workflow(workflow_id)
+    with pytest.raises(RuntimeError):
+        service.execute_queued_workflow(workflow_id)
+    with pytest.raises(WorkflowExecutionExhausted):
         service.execute_queued_workflow(workflow_id)
 
     stored = memory.get_workflow(workflow_id)
@@ -292,11 +321,13 @@ def test_handler_reports_transient_failures_for_retry(queue_env, monkeypatch):
     }
     response = handler_module.handler(event, {})
 
-    # Transient failure: reported so SQS retries / redrives per config.
+    # Transient failure: reported so SQS retries / redrives per config, and
+    # the record is re-queued (not terminal) awaiting the redelivery.
     assert response["batchItemFailures"] == [{"itemIdentifier": "m-fail"}]
     stored = memory.get_workflow(workflow.workflow_id)
     assert stored is not None
-    assert stored.execution_state.value == "failed"
+    assert stored.execution_state.value == "queued"
+    assert "simulated graph failure" in (stored.execution_error or "")
 
 
 def test_handler_acks_permanent_failures_without_retry(queue_env, monkeypatch):
@@ -408,3 +439,99 @@ def test_route_create_returns_503_when_enqueue_fails(queue_env, monkeypatch):
         assert "enqueue" in response.json()["detail"].lower()
     finally:
         app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Request persistence and resumption (continue / rebuild)
+# ---------------------------------------------------------------------------
+
+
+def test_create_persists_full_work_request(queue_env):
+    service, memory, sent, _ = queue_env
+    payload = _full_payload()
+
+    workflow = service.create_workflow(payload)
+
+    stored = memory.get_workflow(workflow.workflow_id)
+    assert stored is not None and stored.work_request is not None
+    assert stored.work_request.priority == "high"
+    assert stored.work_request.deadline == date(2027, 3, 1)
+    assert [p.name for p in stored.work_request.people] == ["Ada", "Grace"]
+    # The queue message carries the payload too, so the worker never
+    # depends on in-process state to reconstruct the request.
+    assert sent[0]["payload"]["priority"] == "high"
+
+
+def test_continue_while_busy_raises(queue_env):
+    service, memory, _, _ = queue_env
+    workflow = service.create_workflow("Busy workflow")
+    # Still QUEUED (never executed) -> continue must be rejected.
+    with pytest.raises(WorkflowBusyError):
+        service.continue_workflow(workflow.workflow_id)
+
+
+def test_continue_enqueues_resumption_and_worker_resumes(queue_env):
+    service, memory, sent, _ = queue_env
+    workflow = service.create_workflow("Offsite prep")
+
+    first = service.execute_queued_workflow(workflow.workflow_id)
+    assert first is not None and first.execution_state.value == "completed"
+    first_task = first.tasks[0]
+
+    # Continuing from the terminal state returns QUEUED immediately and
+    # puts a resumption message (workflow_id + completed_task_ids) on the
+    # queue instead of running the graph inline.
+    resumed = service.continue_workflow(workflow.workflow_id, [first_task.id])
+    assert resumed is not None and resumed.execution_state.value == "queued"
+    assert len(sent) == 2
+    resume_message = sent[1]
+    assert resume_message["workflow_id"] == workflow.workflow_id
+    assert resume_message["completed_task_ids"] == [first_task.id]
+
+    # The worker claims the requeued record and resumes with the ids.
+    second = service.execute_queued_workflow(
+        resume_message["workflow_id"],
+        completed_task_ids=resume_message["completed_task_ids"],
+    )
+    assert second is not None and second.execution_state.value == "completed"
+    assert first_task.id in second.completed_tasks
+
+
+def test_rebuild_enqueues_rebuild_mode(queue_env):
+    service, memory, sent, _ = queue_env
+    workflow = service.create_workflow("Reassess me")
+    service.execute_queued_workflow(workflow.workflow_id)
+
+    current = memory.get_workflow(workflow.workflow_id)
+    rebuilt = service.rebuild_workflow(current)
+    assert rebuilt is not None and rebuilt.execution_state.value == "queued"
+    assert sent[-1] == {"workflow_id": workflow.workflow_id, "mode": "rebuild"}
+
+
+def test_handler_acks_exhausted_failures_permanently(queue_env, monkeypatch):
+    """Three failed deliveries: 1-2 requeue for retry, 3rd is terminal."""
+    import worker_handler as handler_module
+
+    service, memory, sent, _ = queue_env
+    workflow = service.create_workflow("Doomed")
+    message = sent[0]
+    service.graph = ExplodingGraph()  # type: ignore[assignment]
+    monkeypatch.setattr(handler_module, "_get_agent_service", lambda: service)
+
+    def deliver(message_id):
+        return handler_module.handler(
+            {"Records": [{"messageId": message_id, "body": json.dumps(message)}]}, {}
+        )
+
+    deliver("m-1")
+    deliver("m-2")  # attempts=2 -> requeued once more
+    third = deliver("m-3")  # attempts=3 -> exhausted, permanent ack
+
+    assert third["batchItemFailures"] == []
+    body = json.loads(third["body"])
+    result = body["results"][0]
+    assert result["status"] == "error"
+    assert result["permanent"] is True
+    stored = memory.get_workflow(workflow.workflow_id)
+    assert stored is not None
+    assert stored.execution_state.value == "failed"

@@ -23,5 +23,18 @@ class MemoryInterface(Protocol):
         ...
 
     def claim_workflow_for_execution(self, workflow_id: str, worker_id: str) -> WorkflowState | None:
-        """Atomically claim a workflow for execution. Returns the workflow if successful, None if already claimed."""
+        """Atomically claim a workflow for execution.
+
+        Claims QUEUED workflows, and RUNNING workflows whose claim is stale
+        (worker crash takeover). Returns the claimed workflow, or None when
+        the workflow doesn't exist or is held by a fresh claim.
+        """
+        ...
+
+    def set_idempotency_key(self, key: str, workflow_id: str) -> bool:
+        """Atomically record an idempotency key. Returns False if it already exists."""
+        ...
+
+    def get_idempotency_workflow_id(self, key: str) -> str | None:
+        """Return the workflow id recorded for an idempotency key, if any."""
         ...

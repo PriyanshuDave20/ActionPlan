@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Header
 
-from app.agent.service import AgentService, EnqueueError
+from app.agent.service import AgentService, EnqueueError, WorkflowBusyError
 from app.api.dependencies import get_agent_service
 from app.api.dependencies import get_workspace
 from app.models.work_request import WorkRequestInput
-from app.models.workflow import ContinueRequest, WorkflowState, WorkflowExecutionState
+from app.models.workflow import ContinueRequest, WorkflowState
 from app.workspace import WorkspaceStore
 
 router = APIRouter(prefix="/goals", tags=["goals"])
@@ -18,11 +18,15 @@ def create_goal(
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     sync: bool = False,
 ) -> WorkflowState:
-    # Check for existing workflow with the same idempotency key
+    # Check for an existing workflow with the same idempotency key. The
+    # memory store (DynamoDB in production) is shared across Lambda
+    # containers, unlike the per-container SQLite workspace.
     if idempotency_key:
-        existing = workspace.get_by_idempotency_key(idempotency_key)
-        if existing:
-            return existing
+        existing_id = service.memory.get_idempotency_workflow_id(idempotency_key)
+        if existing_id:
+            existing = service.get_workflow(existing_id)
+            if existing:
+                return existing
 
     try:
         if sync:
@@ -34,11 +38,16 @@ def create_goal(
         # successful queued response when the job could not be enqueued.
         raise HTTPException(status_code=503, detail=str(error)) from error
     result = workspace.ensure(workflow)
-    
-    # Store idempotency key if provided
-    if idempotency_key and result:
-        workspace.set_idempotency_key(idempotency_key, result.workflow_id)
-    
+
+    # Store the idempotency key atomically. On a concurrent duplicate
+    # request the loser of the race converges on the winner's workflow.
+    if idempotency_key:
+        if not service.memory.set_idempotency_key(idempotency_key, result.workflow_id):
+            existing_id = service.memory.get_idempotency_workflow_id(idempotency_key)
+            existing = service.get_workflow(existing_id) if existing_id else None
+            if existing:
+                return existing
+
     return result
 
 
@@ -51,7 +60,13 @@ def continue_goal(
     workflow = service.get_workflow(workflow_id)
     if workflow is None:
         raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found.")
-    return service.continue_workflow(workflow, payload.completed_task_ids if payload else [])
+    try:
+        return service.continue_workflow(workflow, payload.completed_task_ids if payload else [])
+    except WorkflowBusyError as error:
+        # Another execution is in flight; the client should keep polling.
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except EnqueueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @router.get("/{workflow_id}/status", response_model=dict)
@@ -63,7 +78,7 @@ def get_workflow_status(
     workflow = service.get_workflow(workflow_id)
     if workflow is None:
         raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found.")
-    
+
     return {
         "workflow_id": workflow.workflow_id,
         "execution_state": workflow.execution_state.value,

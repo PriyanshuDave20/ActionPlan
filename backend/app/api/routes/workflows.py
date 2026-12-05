@@ -8,7 +8,11 @@ from app.integrations.jira import JiraIntegration
 from app.integrations.models import ExecutionRequest, IntegrationResult
 from app.integrations.slack import SlackIntegration
 
-from app.agent.service import AgentService
+from app.agent.service import (
+    AgentService,
+    EnqueueError,
+    WorkflowBusyError,
+)
 from app.agent.project_view import build_project_overview
 from app.agent.optimization import optimize_plan
 from app.agent.validation import validate_plan
@@ -83,15 +87,71 @@ def _refresh_plan_derivations(workflow: WorkflowState, tasks: list) -> None:
     )
 
 
+def _ensure_with_version_carry(workspace: WorkspaceStore, incoming: WorkflowState) -> WorkflowState:
+    """Sync a durable copy into the workspace without regressing versions.
+
+    When the local copy has diverged (user edits bumped its version beyond
+    the durable one), the synced record must not reuse the lower durable
+    version — that would reset the optimistic-version line and cause
+    spurious 409s for clients. The carried-forward version keeps monotonically
+    increasing across both stores.
+    """
+    try:
+        local = workspace.get(incoming.workflow_id)
+    except NotFound:
+        local = None
+    if local is not None and incoming.version <= local.version:
+        incoming.version = local.version + 1
+    return workspace.ensure(incoming)
+
+
+_USER_EDIT_FIELDS = (
+    "project_title",
+    "work_request",
+    "candidate_plan",
+    "plan_validation",
+    "plan_revision_count",
+    "optimization",
+    "tasks",
+    "completed_tasks",
+    "blocked_tasks",
+    "current_task",
+    "current_state",
+    "recommendation",
+    "execution_metadata",
+    "last_assessed_at",
+)
+
+
+def _sync_user_edit_to_memory(service: AgentService, saved: WorkflowState) -> None:
+    """Write user edits through to the durable store (DynamoDB).
+
+    The SQLite workspace stays the optimistic-version/event source of truth
+    for user edits, but the durable record must reflect them too — otherwise
+    the next worker pass (or any durable-fresh read) would silently erase
+    them. Only user-editable fields are overlaid; execution bookkeeping
+    (execution_state/lock/claim/attempts) is untouched so a running worker
+    is never disturbed.
+    """
+    durable = service.get_workflow(saved.workflow_id)
+    if durable is None:
+        return
+    for field in _USER_EDIT_FIELDS:
+        setattr(durable, field, getattr(saved, field))
+    durable.version = saved.version
+    durable.updated_at = saved.updated_at
+    service.memory.save_workflow(durable)
+
+
 def _workspace_workflow(workflow_id: str, service: AgentService, workspace: WorkspaceStore) -> WorkflowState:
     """Resolve the workflow for read/update routes without executing the agent.
 
     The durable store (DynamoDB) is authoritative for asynchronously executed
     workflows: the worker writes COMPLETED there while the local SQLite
     workspace may still hold the pre-execution QUEUED copy. Prefer whichever
-    copy is newer and keep the workspace in sync so optimistic-version saves
-    (transitions, decisions) continue to work. Purely read-only: never
-    builds or invokes the LangGraph.
+    copy is newer and keep the workspace in sync (carrying the version
+    forward) so optimistic-version saves (transitions, decisions) continue
+    to work. Purely read-only: never builds or invokes the LangGraph.
     """
     local = None
     try:
@@ -102,11 +162,11 @@ def _workspace_workflow(workflow_id: str, service: AgentService, workspace: Work
     durable = service.get_workflow(workflow_id)
 
     if durable is not None and (local is None or durable.updated_at > local.updated_at):
-        return _with_overview(workspace.ensure(durable))
+        return _with_overview(_ensure_with_version_carry(workspace, durable))
     if local is not None:
         return _with_overview(local)
     if durable is not None:
-        return _with_overview(workspace.ensure(durable))
+        return _with_overview(_ensure_with_version_carry(workspace, durable))
     raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found.")
 
 
@@ -148,12 +208,15 @@ def refresh_workflow(
     workflow = service.get_workflow(workflow_id)
     if workflow is None:
         raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found.")
-    rebuilt = service.rebuild_workflow(workflow)
-    # Sync the fresh source into SQLite so the optimistic-version check in
-    # save() passes even if SQLite held a different version.
-    workspace.ensure(workflow)
-    try: return _with_overview(workspace.save(rebuilt, workflow.version, "assessment_completed", actor="system"))
-    except WorkspaceError as error: _raise(error)
+    try:
+        result = service.rebuild_workflow(workflow)
+    except WorkflowBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except EnqueueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    # Sync the fresh source into SQLite (carrying the version forward so
+    # clients never see a version regression).
+    return _with_overview(_ensure_with_version_carry(workspace, result))
 
 
 @router.patch("/{workflow_id}/tasks/{task_id}", response_model=WorkflowState)
@@ -170,8 +233,10 @@ def patch_task(workflow_id: str, task_id: str, payload: TaskPatch, service: Agen
     _refresh_plan_derivations(workflow, workflow.tasks)
     if "dependencies" in changed_fields and workflow.recommendation:
         workflow.recommendation.status = "stale"
-    try: return _with_overview(workspace.save(workflow, payload.version, "task_edited", task_id, {"fields": list(payload.model_dump(exclude_none=True, exclude={"version"}))}))
+    try: saved = workspace.save(workflow, payload.version, "task_edited", task_id, {"fields": list(payload.model_dump(exclude_none=True, exclude={"version"}))})
     except WorkspaceError as error: _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.post("/{workflow_id}/tasks/{task_id}/transition", response_model=WorkflowState)
@@ -185,8 +250,10 @@ def transition(workflow_id: str, task_id: str, payload: TaskTransition, service:
             and payload.status in {"completed", "cancelled"}
         ):
             workflow.recommendation.status = "stale"
-        return _with_overview(workspace.save(workflow, payload.version, "task_status_changed", task_id, {"status": payload.status, "reason": payload.reason or ""}))
+        saved = workspace.save(workflow, payload.version, "task_status_changed", task_id, {"status": payload.status, "reason": payload.reason or ""})
     except WorkspaceError as error: _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.post("/{workflow_id}/tasks/{task_id}/notes", response_model=WorkflowState)
@@ -203,9 +270,11 @@ def add_task_note(
         raise HTTPException(status_code=404, detail="Task not found.")
     task.notes.append(TaskNote(content=payload.content.strip()))
     try:
-        return _with_overview(workspace.save(workflow, payload.version if hasattr(payload, "version") else workflow.version, "task_note_added", task_id, {}, actor="user"))
+        saved = workspace.save(workflow, payload.version if hasattr(payload, "version") else workflow.version, "task_note_added", task_id, {}, actor="user")
     except WorkspaceError as error:
         _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.get("/{workflow_id}/events", response_model=list[WorkflowEvent])
@@ -227,17 +296,17 @@ def update_project_details(
     if workflow.work_request is not None:
         workflow.work_request.title = cleaned_title
     try:
-        return _with_overview(
-            workspace.save(
-                workflow,
-                payload.version,
-                "project_details_updated",
-                details={"fields": ["title"]},
-                actor="user",
-            )
+        saved = workspace.save(
+            workflow,
+            payload.version,
+            "project_details_updated",
+            details={"fields": ["title"]},
+            actor="user",
         )
     except WorkspaceError as error:
         _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.get("/{workflow_id}/evidence", response_model=list[WorkflowEvidence])
@@ -253,8 +322,10 @@ def revise_plan(workflow_id: str, payload: PlanRevisionRequest, service: AgentSe
     _refresh_plan_derivations(workflow, payload.tasks)
     if workflow.recommendation:
         workflow.recommendation.status = "stale"
-    try: return _with_overview(workspace.revise(workflow, payload.version, payload.tasks, payload.reason))
+    try: saved = workspace.revise(workflow, payload.version, payload.tasks, payload.reason)
     except WorkspaceError as error: _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.post("/{workflow_id}/updates", response_model=WorkflowState)
@@ -262,8 +333,10 @@ def update(workflow_id: str, payload: WorkflowUpdateRequest, service: AgentServi
     workflow = _workspace_workflow(workflow_id, service, workspace)
     workflow.execution_metadata.setdefault("user_updates", []).append({"text": payload.text, "at": "user-provided"})
     workflow.last_assessed_at = workflow.updated_at
-    try: return _with_overview(workspace.save(workflow, payload.version, "user_information_supplied", details={"text": payload.text}, actor="user"))
+    try: saved = workspace.save(workflow, payload.version, "user_information_supplied", details={"text": payload.text}, actor="user")
     except WorkspaceError as error: _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.post("/{workflow_id}/recommendations/{recommendation_id}/decision", response_model=WorkflowState)
@@ -273,8 +346,10 @@ def recommendation_decision(workflow_id: str, recommendation_id: str, payload: R
     if recommendation is None or recommendation.recommendation_id != recommendation_id: raise HTTPException(status_code=404, detail="Recommendation not found.")
     if recommendation.status == "stale" or workflow.version != payload.version: raise HTTPException(status_code=409, detail="Recommendation is stale. Review the current workflow first.")
     recommendation.status = payload.decision; recommendation.decision_reason = payload.reason; recommendation.decided_at = workflow.updated_at
-    try: return _with_overview(workspace.save(workflow, payload.version, "recommendation_" + payload.decision, recommendation_id, {"reason": payload.reason or ""}))
+    try: saved = workspace.save(workflow, payload.version, "recommendation_" + payload.decision, recommendation_id, {"reason": payload.reason or ""})
     except WorkspaceError as error: _raise(error)
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.post("/{workflow_id}/recommendations/{recommendation_id}/execute", response_model=WorkflowState)
@@ -346,7 +421,7 @@ async def execute_recommendation(
         }
     )
     event_type = "integration_executed" if results else "recommendation_acknowledged"
-    return _with_overview(workspace.save(
+    saved = workspace.save(
         workflow,
         payload.version,
         event_type,
@@ -356,7 +431,9 @@ async def execute_recommendation(
             "ok": all(result.ok for result in results),
         },
         actor="user",
-    ))
+    )
+    _sync_user_edit_to_memory(service, saved)
+    return _with_overview(saved)
 
 
 @router.get("/{workflow_id}/overview", response_model=ProjectOverview)

@@ -1,4 +1,5 @@
 from fastapi import Depends
+import logging
 
 from app.agent.service import AgentService
 from app.config import Settings, get_settings
@@ -7,6 +8,8 @@ from app.memory.interface import MemoryInterface
 from app.rag.factory import create_retriever
 from app.rag.vector_store import VectorRetriever
 from app.workspace import WorkspaceStore
+
+logger = logging.getLogger(__name__)
 
 # Lambda execution environments are reused across warm invocations. These
 # module-level singletons let the LangGraph graph, LLM provider, embedding
@@ -31,7 +34,17 @@ def _build_retriever() -> VectorRetriever:
 def _build_memory() -> MemoryInterface:
     from app.memory.dynamodb import create_memory_store
 
-    return create_memory_store(get_settings())
+    memory = create_memory_store(get_settings())
+    # Make sure the table exists before the first request. Best-effort: an
+    # existing table is the normal case; a transient failure here must not
+    # keep the API from starting (per-message handling raises/retries).
+    ensure_table = getattr(memory, "ensure_table", None)
+    if ensure_table is not None:
+        try:
+            ensure_table()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("ensure_table failed (continuing): %s", exc)
+    return memory
 
 
 def get_llm(settings: Settings = Depends(get_settings)) -> LLMProvider:
