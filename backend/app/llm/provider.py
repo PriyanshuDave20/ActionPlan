@@ -341,11 +341,24 @@ class MockLLMProvider:
         tasks: list[PlannedTaskDraft] = []
         if activities:
             for index, activity in enumerate(activities, start=1):
+                source_document = next(
+                    (
+                        item.source.document
+                        for item in spec.major_activities
+                        if item.content == activity and item.source.document
+                    ),
+                    "",
+                )
+                description = (
+                    f"Work from {source_document} for this step: {activity}"
+                    if source_document
+                    else activity
+                )
                 tasks.append(
                     PlannedTaskDraft(
                         id=f"task_{index}",
                         title=activity,
-                        description=f"{activity} (from project documents).",
+                        description=description,
                         completion_criteria=[f"{activity} completed and reviewed."],
                         deliverable=deliverables[index - 1] if index <= len(deliverables) else None,
                         deliverable_refs=[str(index - 1)] if index <= len(deliverables) else [],
@@ -790,7 +803,9 @@ class LangChainStructuredProvider:
             f"{spec_json}\n\n"
             "ORGANIZATIONAL REQUIREMENTS that must be respected:\n"
             f"{requirements_json}\n\n"
-            "SUPPORTING EVIDENCE retrieved for these requirements:\n"
+            "SUPPORTING EVIDENCE retrieved for these requirements (background "
+            "for writing the guidance - paraphrase it, never copy it into "
+            "tasks):\n"
             f"{evidence}\n\n"
             "Produce a hierarchical work breakdown for THIS project:\n"
             "- 2-6 phases (work packages) appropriate to the project type.\n"
@@ -798,8 +813,20 @@ class LangChainStructuredProvider:
             "objectives and deliverables. A person must know exactly what to "
             "do from the title alone. BAD: 'Complete project research'. "
             "GOOD: 'Compare wild-type and R168C binding-site motifs'.\n"
-            "- Ground every task in the specification; where a task relies on "
-            "document content, quote the passage in evidence_passages.\n"
+            "- Write each task description as a knowledgeable colleague "
+            "briefing the assignee on how to get the work done: plain, "
+            "spoken-style sentences in the order to do them, naming the "
+            "specific documents by filename and the tools, procedures or "
+            "commands to use. Never paste raw document text or long quotes "
+            "into the description - explain it in your own words. BAD: "
+            "'Analyze the binding data as described in the documents.' "
+            "GOOD: 'Pull the wild-type and R168C binding-site data listed "
+            "in bme415_proposal.txt, run the motif comparison with the "
+            "easyCLIP pipeline, and note which residues differ.'\n"
+            "- In evidence_passages, list short source references for the "
+            "task: the document name with page or section, or at most one "
+            "short quoted phrase. These back up the guidance; they are not "
+            "the guidance.\n"
             "- Reference spec deliverables by their zero-based list index in "
             "deliverable_refs and restate them in deliverable.\n"
             "- Propose dependencies between tasks using their ids; only "

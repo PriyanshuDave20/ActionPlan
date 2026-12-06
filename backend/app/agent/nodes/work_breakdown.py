@@ -59,7 +59,7 @@ def build_work_breakdown_node(state: AgentState, llm: LLMProvider) -> AgentState
         logger.exception("Work breakdown generation failed")
         return {
             "candidate_plan": CandidatePlan(
-                rationale="Work breakdown generation failed; no tasks could be produced.",
+                rationale="The plan could not be generated, so no tasks were produced.",
                 tasks=[],
             ),
             "execution_metadata": {"plan": "failed"},

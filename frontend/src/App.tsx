@@ -1039,12 +1039,13 @@ async function decide(decision: string) {
                     ) : null}
                     {task.evidence?.length ? (
                       <div>
-                        <strong>Supporting evidence</strong>
+                        <strong>From the documents</strong>
                         <ul className="plain-list">
                           {task.evidence.map((evidence, index) => (
                             <li key={`${task.id}-evidence-${index}`}>
-                              {evidence.content}
-                              {evidence.source ? <span className="muted"> — {evidence.source}</span> : null}
+                              {evidence.source ? <strong>{evidence.source}</strong> : null}
+                              {evidence.source && evidence.page != null ? <span className="muted"> · page {evidence.page}</span> : null}
+                              {evidence.source ? <span className="muted"> — “{evidence.content}”</span> : evidence.content}
                             </li>
                           ))}
                         </ul>
@@ -1125,8 +1126,9 @@ async function decide(decision: string) {
           <ul className="plain-list">
             {projectEvidence.map((evidence, index) => (
               <li key={`project-evidence-${index}`}>
-                {evidence.content}
-                <span className="muted"> — {evidence.source}</span>
+                <strong>{evidence.source}</strong>
+                {evidence.page != null ? <span className="muted"> · page {evidence.page}</span> : null}
+                <span className="muted"> — “{evidence.content}”</span>
               </li>
             ))}
           </ul>

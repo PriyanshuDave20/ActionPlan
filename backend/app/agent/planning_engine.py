@@ -147,7 +147,7 @@ def repair_breakdown(
     """
     notes: list[str] = []
     if not breakdown.tasks:
-        return CandidatePlan(rationale="Planner produced no tasks.", tasks=[]), notes
+        return CandidatePlan(rationale="The planner did not produce any tasks.", tasks=[]), notes
 
     id_map, id_notes = _normalize_ids(breakdown)
     notes.extend(id_notes)
@@ -236,9 +236,10 @@ def repair_breakdown(
     # Re-run dependency repair for the appended approval task edges.
     plan = CandidatePlan(
         rationale=(
-            f"Work breakdown classified as {breakdown.project_type.replace('_', ' ')}; "
-            "tasks are grounded in the project specification and organized by "
-            "the deterministic dependency engine."
+            f"This {breakdown.project_type.replace('_', ' ')} plan was drafted "
+            "from the project's own documents and ordered so each task starts "
+            "once the ones it depends on are done, with approvals flagged "
+            "where required."
         ),
         assumptions=breakdown.assumptions[:6],
         tasks=tasks,
